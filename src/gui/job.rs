@@ -1,0 +1,290 @@
+//! Background jobs that stream log lines and progress back to the UI.
+//!
+//! Python used `threading.Thread` + `self.after(0, ...)` to hop back onto the
+//! Tk thread. Here a worker thread sends [`JobEvent`]s through a channel, and
+//! the UI drains the channel once per frame in [`Job::poll`].
+
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread::{self, JoinHandle};
+
+use eframe::egui::{self, ProgressBar, Ui};
+use media_download_helper::operations::{FileOperation, Outcome, run_operations};
+
+use super::dialogs::{Dialog, Dialogs};
+use super::widgets::line_list;
+
+/// A message from a worker thread to the UI.
+enum JobEvent {
+    /// Append a log line.
+    Log(String),
+    /// Set the number of items the progress bar counts up to.
+    Total(usize),
+    /// One item finished; advance the progress bar and log its message.
+    Completed(String),
+    /// Show a dialog.
+    Dialog(Dialog),
+    /// Mark the job as having succeeded overall.
+    Succeeded,
+}
+
+/// Worker-side handle for reporting progress.
+///
+/// It is `Sync` (`Sender` and `egui::Context` both are), so one `&Reporter`
+/// can be shared by every thread of a rayon pool.
+pub struct Reporter {
+    sender: Sender<JobEvent>,
+    ctx: egui::Context,
+}
+
+impl Reporter {
+    fn send(&self, event: JobEvent) {
+        // Sending only fails after the window closed; the message has nowhere to go then.
+        if self.sender.send(event).is_ok() {
+            // Wake the UI so the update appears immediately.
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// Append a log line.
+    pub fn log(&self, message: impl Into<String>) {
+        self.send(JobEvent::Log(message.into()));
+    }
+
+    /// Set the progress-bar total.
+    pub fn set_total(&self, total: usize) {
+        self.send(JobEvent::Total(total));
+    }
+
+    /// Record one finished item.
+    pub fn completed(&self, message: &str) {
+        self.send(JobEvent::Completed(message.to_owned()));
+    }
+
+    /// Queue a dialog.
+    pub fn dialog(&self, dialog: Dialog) {
+        self.send(JobEvent::Dialog(dialog));
+    }
+
+    /// Mark the job as successful (see [`Job::poll`]).
+    pub fn succeeded(&self) {
+        self.send(JobEvent::Succeeded);
+    }
+}
+
+/// A job's worker thread and its event channel.
+struct Running {
+    receiver: Receiver<JobEvent>,
+    handle: JoinHandle<()>,
+    succeeded: bool,
+}
+
+/// UI-side state of a tab's background job: log, progress and the running worker.
+#[derive(Default)]
+pub struct Job {
+    running: Option<Running>,
+    log: Vec<String>,
+    done: usize,
+    total: usize,
+}
+
+/// Append `message` to `log`, one entry per line.
+fn push_lines(log: &mut Vec<String>, message: &str) {
+    log.extend(message.lines().map(str::to_owned));
+}
+
+impl Job {
+    /// Whether a worker is currently running.
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Append a log line from the UI thread.
+    pub fn log(&mut self, message: &str) {
+        push_lines(&mut self.log, message);
+    }
+
+    /// Start `work` on a new thread, resetting the progress bar.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - egui context, used to wake the UI on each update
+    /// * `work` - The job body. `Send + 'static` means it may move to another
+    ///   thread and must own (not borrow) everything it uses.
+    pub fn start<F>(&mut self, ctx: &egui::Context, work: F)
+    where
+        F: FnOnce(&Reporter) + Send + 'static,
+    {
+        let (sender, receiver) = mpsc::channel();
+        let reporter = Reporter {
+            sender,
+            ctx: ctx.clone(),
+        };
+        self.done = 0;
+        self.total = 0;
+        let handle = thread::spawn(move || work(&reporter));
+        self.running = Some(Running {
+            receiver,
+            handle,
+            succeeded: false,
+        });
+    }
+
+    /// Apply all pending events. Call once per frame.
+    ///
+    /// # Arguments
+    ///
+    /// * `dialogs` - Receives dialogs queued by the worker
+    ///
+    /// # Returns
+    ///
+    /// `Some(succeeded)` on the frame the job finishes, otherwise `None`.
+    pub fn poll(&mut self, dialogs: &mut Dialogs) -> Option<bool> {
+        let running = self.running.as_mut()?;
+        loop {
+            match running.receiver.try_recv() {
+                Ok(JobEvent::Log(message)) => push_lines(&mut self.log, &message),
+                Ok(JobEvent::Total(total)) => self.total = total,
+                Ok(JobEvent::Completed(message)) => {
+                    self.done += 1;
+                    push_lines(&mut self.log, &message);
+                }
+                Ok(JobEvent::Dialog(dialog)) => dialogs.push(dialog),
+                Ok(JobEvent::Succeeded) => running.succeeded = true,
+                Err(TryRecvError::Empty) => return None,
+                // The worker dropped its `Reporter`, i.e. it returned (or panicked).
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        let finished = self.running.take()?;
+        if finished.handle.join().is_err() {
+            self.log
+                .push("[ERROR] The background task stopped unexpectedly.".to_owned());
+            return Some(false);
+        }
+        Some(finished.succeeded)
+    }
+
+    /// Draw the progress bar with a `done / total` counter.
+    pub fn progress_ui(&self, ui: &mut Ui) {
+        // Precision loss in usize -> f32 is irrelevant for a progress fraction.
+        let fraction = if self.total == 0 {
+            0.0
+        } else {
+            self.done as f32 / self.total as f32
+        };
+        ui.add(
+            ProgressBar::new(fraction)
+                .text(format!("{} / {}", self.done, self.total))
+                .animate(self.is_running()),
+        );
+    }
+
+    /// Draw the scrolling log, filling the remaining space.
+    pub fn log_ui(&self, ui: &mut Ui, id_salt: &str) {
+        line_list(ui, id_salt, &self.log, true, f32::INFINITY);
+    }
+}
+
+/// Run a batch of operations from inside a job, streaming each result.
+///
+/// # Arguments
+///
+/// * `reporter` - Progress sink of the current job
+/// * `operations` - Operations to execute
+/// * `max_workers` - Thread-pool size
+///
+/// # Returns
+///
+/// The outcomes, or `None` if the thread pool could not start (an error dialog
+/// is queued in that case).
+pub fn run_batch<O: FileOperation>(
+    reporter: &Reporter,
+    operations: &[O],
+    max_workers: usize,
+) -> Option<Vec<Outcome>> {
+    reporter.set_total(operations.len());
+    run_operations(operations, max_workers, |outcome| {
+        reporter.completed(outcome.message())
+    })
+    .map_err(|error| reporter.dialog(Dialog::error("Error", error.to_string())))
+    .ok()
+}
+
+/// Messages of every non-successful outcome, ready to append to a dialog body.
+///
+/// # Arguments
+///
+/// * `outcomes` - Results to inspect
+///
+/// # Returns
+///
+/// An empty string if everything succeeded; otherwise a blank line followed by
+/// up to 20 problem messages.
+pub fn problem_report(outcomes: &[Outcome]) -> String {
+    const MAX_LINES: usize = 20;
+    let problems: Vec<&str> = outcomes
+        .iter()
+        .filter(|outcome| !outcome.is_success())
+        .map(Outcome::message)
+        .collect();
+    if problems.is_empty() {
+        return String::new();
+    }
+    let mut report = format!(
+        "\n\n{}",
+        problems[..problems.len().min(MAX_LINES)].join("\n")
+    );
+    if problems.len() > MAX_LINES {
+        report.push_str(&format!("\n... and {} more", problems.len() - MAX_LINES));
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn problem_report_lists_only_failures() {
+        let outcomes = [
+            Outcome::success("ok"),
+            Outcome::error("bad"),
+            Outcome::skipped("meh"),
+        ];
+        assert_eq!(problem_report(&outcomes), "\n\nbad\nmeh");
+        assert_eq!(problem_report(&[Outcome::success("ok")]), "");
+    }
+
+    #[test]
+    fn problem_report_truncates_long_lists() {
+        let outcomes: Vec<_> = (0..25)
+            .map(|index| Outcome::error(index.to_string()))
+            .collect();
+        assert!(problem_report(&outcomes).ends_with("\n... and 5 more"));
+    }
+
+    #[test]
+    fn job_collects_events_until_worker_finishes() {
+        let ctx = egui::Context::default();
+        let mut job = Job::default();
+        let mut dialogs = Dialogs::default();
+
+        job.start(&ctx, |reporter| {
+            reporter.set_total(2);
+            reporter.completed("first\nsecond line");
+            reporter.completed("third");
+            reporter.succeeded();
+        });
+        let finished = loop {
+            if let Some(result) = job.poll(&mut dialogs) {
+                break result;
+            }
+            thread::yield_now();
+        };
+
+        assert!(finished);
+        assert!(!job.is_running());
+        assert_eq!((job.done, job.total), (2, 2));
+        assert_eq!(job.log, ["first", "second line", "third"]);
+    }
+}

@@ -1,0 +1,48 @@
+[package]
+name = "media_download_helper"
+version = "15.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Desktop GUI for extracting, flattening, renaming, muxing and tagging downloaded media"
+readme = "README.md"
+
+[dependencies]
+# Application-level error handling with context (used in main.rs)
+anyhow = "1.0.104"
+# Platform-specific user folders (Downloads, Videos) on Windows/Linux/macOS
+dirs = "7.0.0"
+# Loads OMDB_API_KEY from a local .env file
+dotenvy = "0.15.7"
+# Immediate-mode GUI framework (window, widgets, zoom, theming)
+eframe = "0.37.0"
+# MP4 metadata + cover-art tagging (replaces Python's mutagen)
+mp4ameta = "0.13.0"
+# Bounded thread pools for parallel file operations
+rayon = "1.12.0"
+# IMDb ID pattern matching
+regex = "1.13.2"
+# Native file/folder picker dialogs
+rfd = "0.18.0"
+# Wraps the OMDb API key so it is never accidentally printed or logged
+secrecy = "0.10.3"
+# Deserialization of mkvmerge and OMDb JSON
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# Custom library error types
+thiserror = "2.0.21"
+# Blocking HTTP client (OMDb + poster download); rustls TLS, no OpenSSL needed
+ureq = { version = "3.5.2", features = ["json"] }
+# Recursive directory traversal
+walkdir = "2.5.1"
+# ZIP extraction; pure-Rust codecs only so every target builds without a C toolchain
+zip = { version = "9.8.1", default-features = false, features = ["deflate", "deflate64", "bzip2", "lzma"] }
+
+[dev-dependencies]
+# Throwaway directories so tests never touch real user files
+tempfile = "3.27.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

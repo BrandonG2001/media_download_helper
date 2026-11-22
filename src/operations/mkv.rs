@@ -1,0 +1,753 @@
+//! MKV track filtering and re-muxing via `mkvmerge` (from MKVToolNix).
+//!
+//! Python used `pymkv2`, which itself shells out to `mkvmerge`. Here we call
+//! `mkvmerge -J` directly to read the track list as JSON, choose tracks, and
+//! run one `mkvmerge` command with a single input file.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use super::{FileOperation, Outcome, background_command, display_name, find_files_recursive};
+
+/// Executable name of the MKVToolNix muxer (must be on `PATH`).
+const MKVMERGE: &str = "mkvmerge";
+
+/// Default number of parallel mux threads in batch mode.
+pub const DEFAULT_MUX_THREADS: usize = 8;
+/// Maximum number of parallel mux threads offered in the GUI.
+pub const MAX_MUX_THREADS: usize = 12;
+/// Stem suffix of files written by [`OutputMode::Inline`].
+pub const MUXED_SUFFIX: &str = "_muxed";
+
+/// Errors while identifying or muxing a file.
+#[derive(Debug, Error)]
+pub enum MkvError {
+    /// `mkvmerge` could not be started.
+    #[error("could not run mkvmerge (is MKVToolNix installed and on PATH?): {0}")]
+    Launch(#[source] io::Error),
+    /// `mkvmerge -J` printed something that is not the expected JSON.
+    #[error("unexpected mkvmerge output: {0}")]
+    Json(#[from] serde_json::Error),
+    /// `mkvmerge` could not read the file.
+    #[error("{0}")]
+    Identify(String),
+    /// `mkvmerge` failed while writing the output.
+    #[error("{0}")]
+    Mux(String),
+    /// Creating the output folder failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// Kind of a track as reported by `mkvmerge -J`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackKind {
+    /// Video track.
+    Video,
+    /// Audio track.
+    Audio,
+    /// Subtitle track.
+    Subtitles,
+    /// Anything else (e.g. DVD menu buttons).
+    #[serde(other)]
+    Other,
+}
+
+/// Per-track properties nested inside `mkvmerge -J` output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+struct TrackProperties {
+    /// ISO 639-2 language code such as `"eng"`.
+    language: Option<String>,
+    /// Track title.
+    track_name: Option<String>,
+    /// Container-level commentary flag.
+    #[serde(default)]
+    flag_commentary: bool,
+}
+
+/// One track of an MKV file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MkvTrack {
+    id: u64,
+    #[serde(rename = "type")]
+    kind: TrackKind,
+    #[serde(default)]
+    codec: String,
+    #[serde(default)]
+    properties: TrackProperties,
+}
+
+impl MkvTrack {
+    /// Track ID as used in `mkvmerge` arguments.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Track kind.
+    pub fn kind(&self) -> TrackKind {
+        self.kind
+    }
+
+    /// Codec name, e.g. `"E-AC-3"`.
+    pub fn codec(&self) -> &str {
+        &self.codec
+    }
+
+    /// Language code, if tagged.
+    pub fn language(&self) -> Option<&str> {
+        self.properties.language.as_deref()
+    }
+
+    /// Track title, if set.
+    pub fn name(&self) -> Option<&str> {
+        self.properties
+            .track_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Whether the track is commentary, judged by its flag or a name containing "comment".
+    pub fn is_commentary(&self) -> bool {
+        self.properties.flag_commentary
+            || self
+                .name()
+                .is_some_and(|name| contains_ignore_ascii_case(name, "comment"))
+    }
+}
+
+/// ASCII case-insensitive substring search that does not allocate.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Whether a language code means English.
+fn is_english(language: &str) -> bool {
+    matches!(language, "eng" | "en")
+}
+
+/// Which audio languages to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioLanguages {
+    /// Keep English (`eng` / `en`) audio.
+    pub english: bool,
+    /// Keep Japanese (`jpn`) audio.
+    pub japanese: bool,
+}
+
+impl AudioLanguages {
+    /// Whether at least one language is selected.
+    pub fn any(self) -> bool {
+        self.english || self.japanese
+    }
+
+    /// Whether audio in `language` should be kept.
+    pub fn allows(self, language: &str) -> bool {
+        (self.english && is_english(language)) || (self.japanese && language == "jpn")
+    }
+}
+
+/// Track-selection settings shared by batch and single-file muxing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuxConfig {
+    /// Audio languages to keep.
+    pub languages: AudioLanguages,
+    /// Keep English subtitle tracks.
+    pub include_subtitles: bool,
+    /// Skip files that have no non-commentary English audio.
+    pub require_english: bool,
+}
+
+impl Default for MuxConfig {
+    fn default() -> Self {
+        Self {
+            languages: AudioLanguages {
+                english: true,
+                japanese: false,
+            },
+            include_subtitles: false,
+            require_english: true,
+        }
+    }
+}
+
+/// Whether any non-commentary English audio track exists.
+///
+/// # Arguments
+///
+/// * `tracks` - Tracks from [`identify`]
+pub fn has_required_english_audio(tracks: &[MkvTrack]) -> bool {
+    tracks.iter().any(|track| {
+        track.kind == TrackKind::Audio
+            && track.language().is_some_and(is_english)
+            && !track.is_commentary()
+    })
+}
+
+/// Tracks chosen for the output file.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MuxSelection<'a> {
+    video: Vec<&'a MkvTrack>,
+    audio: Vec<&'a MkvTrack>,
+    subtitles: Vec<&'a MkvTrack>,
+}
+
+/// Choose all video, wanted non-commentary audio, and (optionally) English subtitles.
+fn select_tracks<'a>(tracks: &'a [MkvTrack], config: &MuxConfig) -> MuxSelection<'a> {
+    let of_kind = |kind: TrackKind| tracks.iter().filter(move |track| track.kind == kind);
+    MuxSelection {
+        video: of_kind(TrackKind::Video).collect(),
+        audio: of_kind(TrackKind::Audio)
+            .filter(|track| {
+                track
+                    .language()
+                    .is_some_and(|language| config.languages.allows(language))
+                    && !track.is_commentary()
+            })
+            .collect(),
+        subtitles: if config.include_subtitles {
+            of_kind(TrackKind::Subtitles)
+                .filter(|track| track.language() == Some("eng"))
+                .collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// Comma-join track IDs, each preceded by `prefix` (`"0:"` for `--track-order`).
+fn join_track_ids<'a>(tracks: impl Iterator<Item = &'a MkvTrack>, prefix: &str) -> String {
+    let mut joined = String::new();
+    for (index, track) in tracks.enumerate() {
+        if index > 0 {
+            joined.push(',');
+        }
+        // Writing into a `String` cannot fail.
+        let _ = write!(joined, "{prefix}{}", track.id);
+    }
+    joined
+}
+
+/// Append the select/exclude flags for one kind of track.
+///
+/// `rename` (a plain function pointer) gives each kept track its new title;
+/// `None` keeps the existing titles.
+fn push_track_group(
+    args: &mut Vec<OsString>,
+    tracks: &[&MkvTrack],
+    select_flag: &str,
+    exclude_flag: &str,
+    rename: Option<fn(&MkvTrack) -> &str>,
+) {
+    if tracks.is_empty() {
+        args.push(exclude_flag.into());
+        return;
+    }
+    args.push(select_flag.into());
+    args.push(join_track_ids(tracks.iter().copied(), "").into());
+    if let Some(rename) = rename {
+        for track in tracks {
+            args.push("--track-name".into());
+            args.push(format!("{}:{}", track.id, rename(track)).into());
+        }
+    }
+}
+
+/// Build the complete `mkvmerge` argument list.
+///
+/// Video titles are cleared, audio tracks are titled with their codec, and the
+/// global title is cleared, matching the original Python behaviour.
+fn build_mux_args(
+    source: &Path,
+    destination: &Path,
+    selection: &MuxSelection<'_>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "-o".into(),
+        destination.into(),
+        "--title".into(),
+        OsString::new(),
+    ];
+    push_track_group(
+        &mut args,
+        &selection.video,
+        "--video-tracks",
+        "--no-video",
+        Some(|_| ""),
+    );
+    push_track_group(
+        &mut args,
+        &selection.audio,
+        "--audio-tracks",
+        "--no-audio",
+        Some(MkvTrack::codec),
+    );
+    push_track_group(
+        &mut args,
+        &selection.subtitles,
+        "--subtitle-tracks",
+        "--no-subtitles",
+        None,
+    );
+    let ordered = selection
+        .video
+        .iter()
+        .chain(&selection.audio)
+        .chain(&selection.subtitles);
+    args.push("--track-order".into());
+    args.push(join_track_ids(ordered.copied(), "0:").into());
+    args.push(source.into());
+    args
+}
+
+/// Shape of `mkvmerge -J` output (only the fields we use).
+#[derive(Debug, Deserialize)]
+struct Identification {
+    #[serde(default)]
+    tracks: Vec<MkvTrack>,
+    #[serde(default)]
+    errors: Vec<String>,
+}
+
+/// Read the track list of an MKV file with `mkvmerge -J`.
+///
+/// # Arguments
+///
+/// * `path` - MKV file to inspect
+///
+/// # Returns
+///
+/// All tracks in container order.
+///
+/// # Errors
+///
+/// * [`MkvError::Launch`] if `mkvmerge` is not installed
+/// * [`MkvError::Json`] if the output cannot be parsed
+/// * [`MkvError::Identify`] if `mkvmerge` reports that the file is unreadable
+pub fn identify(path: &Path) -> Result<Vec<MkvTrack>, MkvError> {
+    let output = background_command(MKVMERGE)
+        .arg("-J")
+        .arg(path)
+        .output()
+        .map_err(MkvError::Launch)?;
+    let identification: Identification = serde_json::from_slice(&output.stdout)?;
+    if !identification.errors.is_empty() {
+        return Err(MkvError::Identify(identification.errors.join("; ")));
+    }
+    Ok(identification.tracks)
+}
+
+/// Human-readable track listing for the single-file preview.
+///
+/// # Arguments
+///
+/// * `tracks` - Tracks from [`identify`]
+///
+/// # Returns
+///
+/// Preview lines, grouped by video / audio / subtitles.
+pub fn describe_tracks(tracks: &[MkvTrack]) -> Vec<String> {
+    let mut lines = Vec::with_capacity(tracks.len() + 6);
+    let sections = [
+        (TrackKind::Video, "=== VIDEO TRACKS ==="),
+        (TrackKind::Audio, "=== AUDIO TRACKS ==="),
+        (TrackKind::Subtitles, "=== SUBTITLE TRACKS ==="),
+    ];
+    for (section, (kind, heading)) in sections.into_iter().enumerate() {
+        if section > 0 {
+            lines.push(String::new());
+        }
+        lines.push(heading.to_owned());
+        for (number, track) in tracks.iter().filter(|track| track.kind == kind).enumerate() {
+            let number = number + 1;
+            lines.push(match kind {
+                TrackKind::Video => format!("[{number}] Codec: {}", track.codec),
+                TrackKind::Audio | TrackKind::Subtitles | TrackKind::Other => format!(
+                    "[{number}] {} | {} | {}{}",
+                    track.language().unwrap_or("und"),
+                    track.codec,
+                    track.name().unwrap_or("No name"),
+                    if track.is_commentary() {
+                        "  [COMMENTARY]"
+                    } else {
+                        ""
+                    },
+                ),
+            });
+        }
+    }
+    lines
+}
+
+/// Output filename for single-file mode, optionally tagged with an IMDb ID.
+///
+/// The `[imdbid - tt...]` tag is what the MKV to MP4 tab looks for.
+///
+/// # Arguments
+///
+/// * `base` - Name without extension
+/// * `imdb_id` - IMDb ID such as `tt0133093`, or empty for none
+///
+/// # Examples
+///
+/// ```
+/// use media_download_helper::operations::mkv::tagged_output_name;
+///
+/// assert_eq!(tagged_output_name("Movie", "tt1"), "Movie [imdbid - tt1].mkv");
+/// assert_eq!(tagged_output_name("Movie", ""), "Movie.mkv");
+/// ```
+pub fn tagged_output_name(base: &str, imdb_id: &str) -> String {
+    if imdb_id.is_empty() {
+        format!("{base}.mkv")
+    } else {
+        format!("{base} [imdbid - {imdb_id}].mkv")
+    }
+}
+
+/// Re-muxes one MKV into a new file containing only the wanted tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxOperation {
+    source: PathBuf,
+    destination: PathBuf,
+    config: MuxConfig,
+}
+
+impl MuxOperation {
+    /// Create a mux of `source` into `destination`.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` - Input MKV
+    /// * `destination` - Output MKV path (parent folders are created as needed)
+    /// * `config` - Track-selection settings
+    pub fn new(source: PathBuf, destination: PathBuf, config: MuxConfig) -> Self {
+        Self {
+            source,
+            destination,
+            config,
+        }
+    }
+
+    /// Input file.
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+
+    /// Output file.
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    fn mux(&self) -> Result<Outcome, MkvError> {
+        let name = display_name(&self.source);
+        // mkvmerge silently replaces an existing output file, so check first.
+        // Done before `identify` so re-runs skip finished files without any work.
+        if self.destination.exists() {
+            return Ok(Outcome::skipped(format!(
+                "Skipped (output exists): {}",
+                display_name(&self.destination)
+            )));
+        }
+        let tracks = identify(&self.source)?;
+        if self.config.require_english && !has_required_english_audio(&tracks) {
+            return Ok(Outcome::skipped(format!(
+                "Skipped (no English audio): {name}"
+            )));
+        }
+        let selection = select_tracks(&tracks, &self.config);
+        if let Some(parent) = self.destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let output = background_command(MKVMERGE)
+            .args(build_mux_args(&self.source, &self.destination, &selection))
+            .output()
+            .map_err(MkvError::Launch)?;
+        // mkvmerge exit codes: 0 = OK, 1 = finished with warnings, 2 = error.
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let errors: Vec<&str> = stdout
+                .lines()
+                .filter(|line| line.starts_with("Error"))
+                .collect();
+            let detail = if errors.is_empty() {
+                stdout.trim().to_owned()
+            } else {
+                errors.join("\n")
+            };
+            return Err(MkvError::Mux(detail));
+        }
+        Ok(Outcome::success(format!(
+            "Muxed: {name} -> {}",
+            display_name(&self.destination)
+        )))
+    }
+}
+
+impl FileOperation for MuxOperation {
+    fn execute(&self) -> Outcome {
+        self.mux().unwrap_or_else(|error| {
+            Outcome::error(format!(
+                "Error muxing {}: {error}",
+                display_name(&self.source)
+            ))
+        })
+    }
+}
+
+/// Where batch mode writes its output files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputMode {
+    /// Mirror the input folder tree inside a separate output folder.
+    #[default]
+    OutputFolder,
+    /// Write `<stem>_muxed.mkv` next to each source file.
+    Inline,
+}
+
+/// Whether `path` looks like a file this tool already muxed (`<stem>_muxed.mkv`).
+fn is_muxed_output(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.ends_with(MUXED_SUFFIX))
+}
+
+/// Plan one [`MuxOperation`] per MKV found recursively under `input_dir`.
+///
+/// Files whose stem ends in [`MUXED_SUFFIX`] are skipped: they are outputs of an
+/// earlier inline run, and muxing them again would create `*_muxed_muxed.mkv`.
+///
+/// # Arguments
+///
+/// * `input_dir` - Folder tree to search
+/// * `output_dir` - Output root (used only with [`OutputMode::OutputFolder`])
+/// * `mode` - How destination paths are derived
+/// * `config` - Track-selection settings for every file
+///
+/// # Returns
+///
+/// Operations sorted by source path.
+pub fn build_batch_mux_operations(
+    input_dir: &Path,
+    output_dir: &Path,
+    mode: OutputMode,
+    config: MuxConfig,
+) -> Vec<MuxOperation> {
+    find_files_recursive(input_dir, "mkv")
+        .into_iter()
+        .filter(|source| !is_muxed_output(source))
+        .map(|source| {
+            let destination = match mode {
+                OutputMode::Inline => {
+                    let mut name = source.file_stem().unwrap_or_default().to_os_string();
+                    name.push(MUXED_SUFFIX);
+                    name.push(".mkv");
+                    source.with_file_name(name)
+                }
+                OutputMode::OutputFolder => {
+                    let relative = source
+                        .strip_prefix(input_dir)
+                        .expect("walkdir only yields paths inside its root");
+                    output_dir.join(relative).with_extension("mkv")
+                }
+            };
+            MuxOperation::new(source, destination, config)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args_as_strings(args: &[OsString]) -> Vec<String> {
+        args.iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    const SAMPLE_JSON: &str = r#"{
+        "tracks": [
+            {"id": 0, "type": "video", "codec": "AVC", "properties": {"language": "und"}},
+            {"id": 1, "type": "audio", "codec": "E-AC-3",
+             "properties": {"language": "eng", "track_name": "Surround"}},
+            {"id": 2, "type": "audio", "codec": "AC-3",
+             "properties": {"language": "eng", "track_name": "Director's Commentary"}},
+            {"id": 3, "type": "audio", "codec": "AAC",
+             "properties": {"language": "jpn", "flag_commentary": true}},
+            {"id": 4, "type": "audio", "codec": "Opus", "properties": {"language": "jpn"}},
+            {"id": 5, "type": "subtitles", "codec": "SRT", "properties": {"language": "eng"}},
+            {"id": 6, "type": "subtitles", "codec": "SRT", "properties": {"language": "spa"}},
+            {"id": 7, "type": "buttons", "codec": "VobBtn"}
+        ]
+    }"#;
+
+    fn sample_tracks() -> Vec<MkvTrack> {
+        serde_json::from_str::<Identification>(SAMPLE_JSON)
+            .expect("valid sample")
+            .tracks
+    }
+
+    #[test]
+    fn parses_mkvmerge_json() {
+        let tracks = sample_tracks();
+        assert_eq!(tracks.len(), 8);
+        assert_eq!(tracks[7].kind(), TrackKind::Other);
+        assert_eq!(tracks[1].name(), Some("Surround"));
+    }
+
+    #[test]
+    fn commentary_detected_by_name_or_flag() {
+        let tracks = sample_tracks();
+        assert!(!tracks[1].is_commentary());
+        assert!(tracks[2].is_commentary());
+        assert!(tracks[3].is_commentary());
+    }
+
+    #[test]
+    fn selection_filters_languages_commentary_and_subtitles() {
+        let tracks = sample_tracks();
+        let config = MuxConfig {
+            languages: AudioLanguages {
+                english: true,
+                japanese: true,
+            },
+            include_subtitles: true,
+            require_english: true,
+        };
+
+        let selection = select_tracks(&tracks, &config);
+
+        let ids = |list: &[&MkvTrack]| list.iter().map(|track| track.id()).collect::<Vec<_>>();
+        assert_eq!(ids(&selection.video), [0]);
+        assert_eq!(ids(&selection.audio), [1, 4]);
+        assert_eq!(ids(&selection.subtitles), [5]);
+    }
+
+    #[test]
+    fn mux_args_rename_tracks_and_set_order() {
+        let tracks = sample_tracks();
+        let selection = select_tracks(&tracks, &MuxConfig::default());
+
+        let args = args_as_strings(&build_mux_args(
+            Path::new("in.mkv"),
+            Path::new("out.mkv"),
+            &selection,
+        ));
+
+        assert_eq!(
+            args,
+            [
+                "-o",
+                "out.mkv",
+                "--title",
+                "",
+                "--video-tracks",
+                "0",
+                "--track-name",
+                "0:",
+                "--audio-tracks",
+                "1",
+                "--track-name",
+                "1:E-AC-3",
+                "--no-subtitles",
+                "--track-order",
+                "0:0,0:1",
+                "in.mkv",
+            ]
+        );
+    }
+
+    #[test]
+    fn english_requirement_ignores_commentary() {
+        let tracks = sample_tracks();
+        assert!(has_required_english_audio(&tracks));
+        assert!(!has_required_english_audio(&tracks[2..]));
+    }
+
+    #[test]
+    fn describe_tracks_flags_commentary() {
+        let lines = describe_tracks(&sample_tracks());
+        assert_eq!(lines[0], "=== VIDEO TRACKS ===");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "[2] eng | AC-3 | Director's Commentary  [COMMENTARY]")
+        );
+    }
+
+    #[test]
+    fn batch_destinations_follow_output_mode() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let input = dir.path().join("in");
+        fs::create_dir_all(input.join("show")).expect("mkdir");
+        fs::write(input.join("show/ep.MKV"), b"").expect("write");
+        let output = dir.path().join("out");
+
+        let mirrored = build_batch_mux_operations(
+            &input,
+            &output,
+            OutputMode::OutputFolder,
+            MuxConfig::default(),
+        );
+        let inline =
+            build_batch_mux_operations(&input, &output, OutputMode::Inline, MuxConfig::default());
+
+        assert_eq!(
+            mirrored[0].destination(),
+            output.join("show").join("ep.mkv")
+        );
+        assert_eq!(
+            inline[0].destination(),
+            input.join("show").join("ep_muxed.mkv")
+        );
+    }
+
+    #[test]
+    fn batch_skips_previous_muxed_outputs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(dir.path().join("Movie.mkv"), b"").expect("write");
+        fs::write(dir.path().join("Movie_muxed.mkv"), b"").expect("write");
+
+        let operations = build_batch_mux_operations(
+            dir.path(),
+            dir.path(),
+            OutputMode::Inline,
+            MuxConfig::default(),
+        );
+
+        assert_eq!(operations.len(), 1);
+        assert_eq!(display_name(operations[0].source()), "Movie.mkv");
+    }
+
+    #[test]
+    fn existing_output_is_skipped_not_overwritten() {
+        // The existence check runs before mkvmerge, so no external tool is needed.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("Movie.mkv");
+        let destination = dir.path().join("Movie_muxed.mkv");
+        fs::write(&source, b"source").expect("write");
+        fs::write(&destination, b"earlier result").expect("write");
+
+        let outcome =
+            MuxOperation::new(source, destination.clone(), MuxConfig::default()).execute();
+
+        assert_eq!(
+            outcome.status(),
+            crate::operations::OperationStatus::Skipped
+        );
+        assert_eq!(
+            outcome.message(),
+            "Skipped (output exists): Movie_muxed.mkv"
+        );
+        assert_eq!(fs::read(destination).expect("read"), b"earlier result");
+    }
+}

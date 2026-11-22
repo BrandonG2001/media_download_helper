@@ -1,0 +1,159 @@
+# Media Download Helper (Rust)
+
+A desktop GUI for managing and processing downloaded media files: a Rust port of the
+Python/CustomTkinter **MediaDownloadHelper** (v15), built with [egui/eframe](https://github.com/emilk/egui).
+
+It produces a single self-contained executable with no Python runtime and no installer.
+
+---
+
+## Features
+
+| Tab | What it does |
+|---|---|
+| **ZIP Extractor** | Batch-extracts ZIP archives from one or more folders (multi-select picker or drag-and-drop from your file manager) in parallel, with a live progress bar; deletes each ZIP after a successful extraction |
+| **Folder Flattener** | Moves files from nested subfolders up to a root folder, with file-type filters, `(n)` conflict suffixes, and optional empty-folder cleanup |
+| **Rename** | Filename Cleaner, Power Rename (with presets), Prepend / Append, and Normalize TV Seasons, all with live preview and multi-level undo |
+| **MKV Muxer** | Keeps audio tracks by language, removes commentary, optionally keeps English subtitles; batch and single-file modes |
+| **MKV -> MP4** | Converts MKV to MP4 with ffmpeg, fetches OMDb metadata + poster, embeds them, and files the result into rating folders (`PG-13/`, `R/`, ...) |
+
+General UI:
+
+- **Ctrl + mouse wheel** zooms the whole interface (Ctrl + `+` / `-` / `0` also work).
+- Themes: **Dark** (default), **Light**, **Dark Blue**, **Gray** (picker in the top-right corner).
+- Long-running work runs on background threads; the window stays responsive.
+
+---
+
+## Requirements
+
+### External tools (must be on `PATH`)
+
+| Tool | Needed by | Install |
+|---|---|---|
+| `ffmpeg` | MKV -> MP4 tab | [ffmpeg.org](https://ffmpeg.org/download.html), `winget install ffmpeg`, `apt install ffmpeg` |
+| `mkvmerge` | MKV Muxer tab | Part of [MKVToolNix](https://mkvtoolnix.download/) (`apt install mkvtoolnix`) |
+
+### OMDb API key
+
+The MKV -> MP4 tab looks up movie metadata on [OMDb](https://www.omdbapi.com/).
+Get a free key at [omdbapi.com/apikey.aspx](https://www.omdbapi.com/apikey.aspx), then either:
+
+- copy `.env.example` to `.env` (next to the executable, or in the folder you launch it from) and set `OMDB_API_KEY=...`, or
+- type the key into the tab's **OMDb API key** field.
+
+`.env` is git-ignored. The key is held in a `secrecy::SecretString` and is never written to the log.
+
+---
+
+## Building
+
+Requires Rust **1.88+** ([rustup.rs](https://rustup.rs)).
+
+```bash
+cargo build --release
+# Windows: target/release/media_download_helper.exe
+# Linux:   target/release/media_download_helper
+```
+
+### Portable release
+
+- **Windows (x86-64):** `.cargo/config.toml` statically links the C runtime, so
+  `media_download_helper.exe` runs on any Windows 10/11 machine without the VC++ redistributable.
+  Copy the `.exe` (plus an optional `.env`) anywhere.
+- **Linux (x86-64 / ARM64):** the binary needs only the system graphics stack. Build on the target
+  machine (or a matching container) because `ring` (used for HTTPS) compiles a little C code:
+
+  ```bash
+  # Debian/Ubuntu build prerequisites
+  sudo apt install build-essential pkg-config libxkbcommon-dev
+  cargo build --release
+  ```
+
+  Native file dialogs use the XDG desktop portal (`xdg-desktop-portal`), which ships with
+  GNOME, KDE and most other desktops.
+
+---
+
+## Development
+
+```bash
+cargo test                       # unit tests + doc tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+cargo doc --no-deps --open       # API documentation
+```
+
+Tests use temporary directories and a fake metadata provider, so they never touch your real files
+and need no network, `ffmpeg` or `mkvmerge`.
+
+---
+
+## Project structure
+
+```
+src/
+├── lib.rs                  # Library root: GUI-independent logic
+├── constants.rs            # Presets, extension lists, default folders
+├── operations/
+│   ├── mod.rs              # FileOperation trait, Outcome, run_operations(), path helpers
+│   ├── zip.rs              # ZipExtractOperation
+│   ├── flatten.rs          # FlattenMoveOperation, FileCategory, empty-folder cleanup
+│   ├── rename.rs           # RenameOperation + pure preview functions
+│   ├── tv_seasons.rs       # Normalize TV Seasons planner
+│   ├── mkv.rs              # mkvmerge identify / track selection / MuxOperation
+│   └── mp4.rs              # ffmpeg, OMDb client, tagging, ConvertAndTagOperation
+├── main.rs                 # Binary entry point (loads .env, opens the window)
+└── gui/
+    ├── mod.rs              # App: tab bar, theme picker, Ctrl+scroll zoom, dialog routing
+    ├── theme.rs            # Dark / Light / Dark Blue / Gray
+    ├── dialogs.rs          # In-app modal dialogs and confirmations
+    ├── job.rs              # Background jobs: log + progress streaming over channels
+    ├── widgets.rs          # Shared widgets (virtualised line list, coloured buttons)
+    ├── zip_tab.rs
+    ├── flatten_tab.rs
+    ├── rename_tab.rs
+    ├── mkv_tab.rs
+    └── mp4_tab.rs
+```
+
+### Architecture
+
+- Every filesystem action implements the `FileOperation` trait: `execute(&self) -> Outcome`.
+  `run_operations` runs a batch on a bounded `rayon` thread pool and streams each `Outcome` to a
+  callback as it completes (the equivalent of Python's `ThreadPoolExecutor` + `as_completed`).
+- GUI tabs are plain structs owned by `App` (instead of Python mixins). Background work runs on a
+  worker thread that sends events through an `mpsc` channel; the UI drains it every frame
+  (instead of Tk's `after(0, ...)`).
+- Lists (logs, previews) only lay out visible rows, so folders with thousands of files stay smooth.
+
+---
+
+## Differences from the Python version
+
+Behaviour matches the Python app, except for these deliberate fixes:
+
+| Area | Python | Rust |
+|---|---|---|
+| Folder Flattener | Two same-named files from different subfolders got the same destination and one overwrote the other | Destinations are deduplicated within the batch (case-insensitively on Windows/macOS) and existing files are never overwritten |
+| ZIP Extractor | Extracted to a temp folder, then moved every file | Streams entries directly to their destination; entries with unsafe paths (`../`) are skipped |
+| MKV Muxer | Commentary flag ignored when a track had no name | Commentary detected by name **or** flag |
+| MKV Muxer | Re-running a batch overwrote existing outputs and re-muxed `_muxed` files into `*_muxed_muxed.mkv` | Existing outputs are skipped (`Skipped (output exists)`) and `*_muxed.mkv` inputs are ignored |
+| MKV Muxer | `pymkv2` dependency | Calls `mkvmerge -J` / `mkvmerge` directly |
+| MKV -> MP4 | Failed ffmpeg runs left a partial `.mp4` that later runs skipped | Partial output is deleted on failure |
+| MKV -> MP4 | Tags were only written when a poster downloaded; poster saved to a temp file | Tags always written, cover art added when available; poster kept in memory |
+| MKV -> MP4 | API key hard-coded in source | Read from `.env` / typed in, stored as a secret |
+| Renames / moves | Some paths could silently overwrite an existing file | Never overwrites; conflicts are reported as skipped/errors |
+| Logs | Emoji status icons | Plain-text tags such as `[OK]`, `[SKIP]`, `[ERROR]` |
+
+The PyInstaller helper (`GUI_create_exe.py`) has no equivalent: `cargo build --release` produces
+the executable directly.
+
+---
+
+## Version history
+
+| Version | Change |
+|---|---|
+| 1-15 | Python releases (ZIP extractor through MKV -> MP4 converter) |
+| 15.0.0 (Rust) | Full Rust port with feature parity, Ctrl+scroll zoom and selectable themes |

@@ -1,0 +1,381 @@
+//! "MKV Muxer" tab with Batch and Single File sub-views.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
+use eframe::egui::{self, Checkbox, Slider, TextEdit, Ui};
+use media_download_helper::constants::videos_folder;
+use media_download_helper::operations::mkv::{
+    DEFAULT_MUX_THREADS, MAX_MUX_THREADS, MuxConfig, MuxOperation, OutputMode,
+    build_batch_mux_operations, describe_tracks, identify, tagged_output_name,
+};
+use media_download_helper::operations::{
+    FileOperation, OperationStatus, OutcomeSummary, display_name,
+};
+
+use super::dialogs::{Dialog, Dialogs};
+use super::job::{Job, run_batch};
+use super::widgets::{CLEAR, GO, colored_button, line_list, path_label, pick_folder};
+
+/// Which sub-view is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MkvView {
+    #[default]
+    Batch,
+    SingleFile,
+}
+
+/// State of the MKV Muxer tab.
+#[derive(Default)]
+pub struct MkvTab {
+    view: MkvView,
+    batch: BatchMux,
+    single: SingleMux,
+}
+
+impl MkvTab {
+    /// Process background events for both sub-views.
+    pub fn poll(&mut self, dialogs: &mut Dialogs) {
+        self.batch.job.poll(dialogs);
+        self.single.poll(dialogs);
+    }
+
+    /// Draw the tab.
+    pub fn ui(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.view, MkvView::Batch, "Batch");
+            ui.selectable_value(&mut self.view, MkvView::SingleFile, "Single File");
+        });
+        ui.separator();
+        match self.view {
+            MkvView::Batch => self.batch.ui(ui),
+            MkvView::SingleFile => self.single.ui(ui),
+        }
+    }
+}
+
+/// Language / filter checkboxes shared by both sub-views, plus optional extra columns.
+fn mux_options_ui(ui: &mut Ui, config: &mut MuxConfig, extra: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(|ui| {
+        ui.group(|ui| {
+            ui.vertical(|ui| {
+                ui.strong("Audio Languages");
+                ui.checkbox(&mut config.languages.english, "English");
+                ui.checkbox(&mut config.languages.japanese, "Japanese");
+            });
+        });
+        // "Skip if no English audio" is meaningless when English is not kept.
+        if !config.languages.english {
+            config.require_english = false;
+        }
+        ui.group(|ui| {
+            ui.vertical(|ui| {
+                ui.strong("Filters");
+                ui.add_enabled(
+                    config.languages.english,
+                    Checkbox::new(&mut config.require_english, "Skip if no English audio"),
+                );
+                ui.checkbox(&mut config.include_subtitles, "Include English subtitles");
+            });
+        });
+        extra(ui);
+    });
+}
+
+/// A labelled folder row with a Browse button.
+fn folder_row(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>, start: Option<&Path>) {
+    ui.horizontal(|ui| {
+        ui.add_sized([110.0, 18.0], egui::Label::new(label));
+        if ui.button("Browse").clicked()
+            && let Some(folder) = pick_folder(start)
+        {
+            *path = Some(folder);
+        }
+        ui.label(path_label(path.as_deref(), "Not selected"));
+    });
+}
+
+/// Batch sub-view state.
+struct BatchMux {
+    input_dir: Option<PathBuf>,
+    output_dir: Option<PathBuf>,
+    output_mode: OutputMode,
+    config: MuxConfig,
+    threads: usize,
+    job: Job,
+}
+
+impl Default for BatchMux {
+    fn default() -> Self {
+        Self {
+            input_dir: None,
+            output_dir: Some(videos_folder()),
+            output_mode: OutputMode::default(),
+            config: MuxConfig {
+                include_subtitles: true,
+                ..MuxConfig::default()
+            },
+            threads: DEFAULT_MUX_THREADS,
+            job: Job::default(),
+        }
+    }
+}
+
+impl BatchMux {
+    fn ui(&mut self, ui: &mut Ui) {
+        folder_row(ui, "Input folder:", &mut self.input_dir, None);
+        let output_start = self.output_dir.clone();
+        folder_row(
+            ui,
+            "Output folder:",
+            &mut self.output_dir,
+            output_start.as_deref(),
+        );
+
+        ui.group(|ui| {
+            ui.strong("Output Mode");
+            ui.radio_value(
+                &mut self.output_mode,
+                OutputMode::OutputFolder,
+                "Save to output folder (preserve folder structure)",
+            );
+            ui.radio_value(
+                &mut self.output_mode,
+                OutputMode::Inline,
+                "Append \"_muxed\" and save alongside source file",
+            );
+        });
+
+        let threads = &mut self.threads;
+        mux_options_ui(ui, &mut self.config, |ui| {
+            ui.group(|ui| {
+                ui.vertical(|ui| {
+                    ui.strong("Max Threads");
+                    ui.add(Slider::new(threads, 1..=MAX_MUX_THREADS));
+                });
+            });
+        });
+
+        self.job.progress_ui(ui);
+        if ui
+            .add_enabled(
+                !self.job.is_running(),
+                colored_button("Start Batch Mux", GO),
+            )
+            .clicked()
+        {
+            self.start(ui.ctx());
+        }
+        self.job.log_ui(ui, "mkv_batch_log");
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        let Some(input_dir) = self.input_dir.clone() else {
+            self.job.log("[ERROR] No input folder selected");
+            return;
+        };
+        if !self.config.languages.any() {
+            self.job.log("[ERROR] No audio languages selected");
+            return;
+        }
+        let output_dir = match (self.output_mode, &self.output_dir) {
+            (OutputMode::OutputFolder, None) => {
+                self.job.log("[ERROR] No output folder selected");
+                return;
+            }
+            (_, output_dir) => output_dir.clone().unwrap_or_default(),
+        };
+        let (mode, config, threads) = (self.output_mode, self.config, self.threads);
+        self.job.start(ctx, move |reporter| {
+            let operations = build_batch_mux_operations(&input_dir, &output_dir, mode, config);
+            if operations.is_empty() {
+                reporter.log("[ERROR] No MKV files found");
+                return;
+            }
+            reporter.log(format!(
+                "Batch mux started - {} file(s), {threads} thread(s)",
+                operations.len()
+            ));
+            if let Some(outcomes) = run_batch(reporter, &operations, threads) {
+                let summary = OutcomeSummary::from_outcomes(&outcomes);
+                reporter.log(format!("Batch mux complete - {summary}"));
+            }
+        });
+    }
+}
+
+/// Single-file sub-view state.
+struct SingleMux {
+    input_file: Option<PathBuf>,
+    output_dir: Option<PathBuf>,
+    output_name: String,
+    imdb_id: String,
+    config: MuxConfig,
+    track_preview: Vec<String>,
+    /// Receives the track listing from the background `mkvmerge -J` call.
+    track_receiver: Option<Receiver<Vec<String>>>,
+    job: Job,
+}
+
+impl Default for SingleMux {
+    fn default() -> Self {
+        Self {
+            input_file: None,
+            output_dir: Some(videos_folder()),
+            output_name: String::new(),
+            imdb_id: String::new(),
+            config: MuxConfig::default(),
+            track_preview: Vec::new(),
+            track_receiver: None,
+            job: Job::default(),
+        }
+    }
+}
+
+impl SingleMux {
+    fn poll(&mut self, dialogs: &mut Dialogs) {
+        if let Some(receiver) = &self.track_receiver
+            && let Ok(lines) = receiver.try_recv()
+        {
+            self.track_preview = lines;
+            self.track_receiver = None;
+        }
+        // A successful mux clears the form, like the Python version.
+        if self.job.poll(dialogs) == Some(true) {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self {
+            job: std::mem::take(&mut self.job),
+            ..Self::default()
+        };
+    }
+
+    fn ui(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.add_sized([110.0, 18.0], egui::Label::new("Input file:"));
+            if ui.button("Browse").clicked()
+                && let Some(file) = rfd::FileDialog::new()
+                    .add_filter("MKV files", &["mkv"])
+                    .pick_file()
+            {
+                self.select_input(ui.ctx(), file);
+            }
+            if ui.add(colored_button("Clear", CLEAR)).clicked() {
+                self.clear();
+            }
+            ui.label(
+                self.input_file
+                    .as_deref()
+                    .map_or("Not selected".into(), display_name),
+            );
+        });
+        let output_start = self.output_dir.clone();
+        folder_row(
+            ui,
+            "Output folder:",
+            &mut self.output_dir,
+            output_start.as_deref(),
+        );
+
+        ui.horizontal(|ui| {
+            ui.label("Output filename:");
+            ui.add(TextEdit::singleline(&mut self.output_name).desired_width(400.0));
+            ui.label("IMDb ID (optional):");
+            ui.add(
+                TextEdit::singleline(&mut self.imdb_id)
+                    .desired_width(140.0)
+                    .hint_text("tt1234567"),
+            );
+        });
+
+        mux_options_ui(ui, &mut self.config, |_| {});
+
+        if ui
+            .add_enabled(!self.job.is_running(), colored_button("Mux File", GO))
+            .clicked()
+        {
+            self.start(ui.ctx());
+        }
+
+        ui.strong("Track Preview");
+        line_list(ui, "mkv_track_preview", &self.track_preview, false, 220.0);
+        self.job.log_ui(ui, "mkv_single_log");
+    }
+
+    /// Remember the chosen file, pre-fill the form, and read its tracks in the background.
+    fn select_input(&mut self, ctx: &egui::Context, file: PathBuf) {
+        self.output_name = file
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.output_dir = file.parent().map(Path::to_path_buf);
+        self.track_preview = vec!["Reading tracks...".to_owned()];
+
+        let (sender, receiver) = mpsc::channel();
+        // Replacing the receiver discards any result still pending for a previous file.
+        self.track_receiver = Some(receiver);
+        let (path, ctx) = (file.clone(), ctx.clone());
+        thread::spawn(move || {
+            let lines = match identify(&path) {
+                Ok(tracks) => describe_tracks(&tracks),
+                Err(error) => vec![format!("Failed to read file: {error}")],
+            };
+            if sender.send(lines).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.input_file = Some(file);
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        let Some(input_file) = self.input_file.clone() else {
+            self.job.log("[ERROR] No input file selected");
+            return;
+        };
+        if !self.config.languages.any() {
+            self.job.log("[ERROR] No audio languages selected");
+            return;
+        }
+        let Some(output_dir) = &self.output_dir else {
+            self.job.log("[ERROR] No output folder selected");
+            return;
+        };
+        let stem = input_file.file_stem().unwrap_or_default().to_string_lossy();
+        let base = match self.output_name.trim() {
+            "" => stem.as_ref(),
+            name => name,
+        };
+        let destination = output_dir.join(tagged_output_name(base, self.imdb_id.trim()));
+        let operation = MuxOperation::new(input_file.clone(), destination, self.config);
+
+        self.job.start(ctx, move |reporter| {
+            let output_name = display_name(operation.destination());
+            reporter.log(format!(
+                "Mux started\n   Input : {}\n   Output: {output_name}",
+                display_name(operation.source())
+            ));
+            let outcome = operation.execute();
+            reporter.log(outcome.message());
+            match outcome.status() {
+                OperationStatus::Success => {
+                    reporter.dialog(Dialog::info(
+                        "Done",
+                        format!("Mux complete:\n{output_name}"),
+                    ));
+                    reporter.succeeded();
+                }
+                OperationStatus::Error => {
+                    reporter.dialog(Dialog::error("Mux Failed", outcome.message()));
+                }
+                OperationStatus::Skipped => {
+                    reporter.dialog(Dialog::warning("Mux Skipped", outcome.message()));
+                }
+            }
+        });
+    }
+}
