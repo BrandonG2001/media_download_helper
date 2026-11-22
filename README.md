@@ -61,8 +61,10 @@ cargo build --release
 - **Windows (x86-64):** `.cargo/config.toml` statically links the C runtime, so
   `media_download_helper.exe` runs on any Windows 10/11 machine without the VC++ redistributable.
   Copy the `.exe` (plus an optional `.env`) anywhere.
-- **Linux (x86-64 / ARM64):** the binary needs only the system graphics stack. Build on the target
-  machine (or a matching container) because `ring` (used for HTTPS) compiles a little C code:
+- **Linux (x86-64 / ARM64):** prebuilt `.tar.gz` archives are attached to each GitHub release by the
+  [Linux release workflow](.github/workflows/release.yml), which runs whenever a `v*` tag is pushed.
+  They are built on Ubuntu 22.04, so they run on glibc 2.35+ distributions. To build yourself, do it on
+  the target machine (or a matching container) because `ring` (used for HTTPS) compiles a little C code:
 
   ```bash
   # Debian/Ubuntu build prerequisites
