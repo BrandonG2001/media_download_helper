@@ -241,8 +241,12 @@ fn stream_codecs(file: &Path, stream_type: &str) -> Vec<String> {
         "ffprobe failed on {}",
         file.display()
     );
+    // Older ffprobe versions (e.g. Ubuntu 22.04's) print blank lines after
+    // AC-3 streams, so skip empty lines.
     String::from_utf8_lossy(&output.stdout)
         .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect()
 }

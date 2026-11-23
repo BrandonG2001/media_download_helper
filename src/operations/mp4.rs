@@ -386,8 +386,16 @@ pub fn first_audio_codec(source: &Path, cancel: &CancelToken) -> Option<String> 
         .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
         .arg(source);
     let output = output_cancellable(&mut command, cancel).ok()??;
-    let codec = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (output.status.success() && !codec.is_empty()).then_some(codec)
+    if !output.status.success() {
+        return None;
+    }
+    // Older ffprobe versions print blank lines after some streams (e.g. AC-3
+    // side data), so take the first non-empty line.
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
 }
 
 /// Write cover art and OMDb tags into `mp4` in place.
