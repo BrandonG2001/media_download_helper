@@ -4,6 +4,7 @@ version = "15.0.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Desktop GUI for extracting, flattening, renaming, muxing and tagging downloaded media"
+license = "MIT OR Apache-2.0"
 readme = "README.md"
 
 [dependencies]

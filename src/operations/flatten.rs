@@ -134,13 +134,17 @@ impl FlattenMoveOperation {
     }
 }
 
-/// Move a file, falling back to copy + delete when a plain rename is
-/// impossible (e.g. the subfolder is a mount point on a different device).
+/// Move a file, falling back to copy + delete only when source and target are
+/// on different devices (e.g. the subfolder is a mount point). Any other rename
+/// error, such as a permission problem, is returned as-is.
 fn move_file(from: &Path, to: &Path) -> io::Result<()> {
-    fs::rename(from, to).or_else(|_| {
-        fs::copy(from, to)?;
-        fs::remove_file(from)
-    })
+    match fs::rename(from, to) {
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            fs::copy(from, to)?;
+            fs::remove_file(from)
+        }
+        result => result,
+    }
 }
 
 impl FileOperation for FlattenMoveOperation {

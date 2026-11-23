@@ -12,7 +12,7 @@ use secrecy::SecretString;
 
 use super::dialogs::Dialogs;
 use super::job::{Job, run_batch};
-use super::widgets::{GO, colored_button, pick_folder};
+use super::widgets::{FileDrop, GO, colored_button, pick_folder};
 
 /// State of the MKV -> MP4 tab.
 pub struct Mp4Tab {
@@ -49,6 +49,11 @@ impl Mp4Tab {
 
     /// Draw the tab.
     pub fn ui(&mut self, ui: &mut Ui) {
+        let drop = FileDrop::read(ui);
+        if let Some(folder) = drop.first_folder() {
+            self.folder = folder.display().to_string();
+        }
+        drop.hint_ui(ui, "Drop a folder to use it as the source folder");
         ui.horizontal(|ui| {
             ui.add_sized([110.0, 18.0], egui::Label::new("Source folder:"));
             ui.add(TextEdit::singleline(&mut self.folder).desired_width(600.0));

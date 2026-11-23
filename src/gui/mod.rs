@@ -10,6 +10,7 @@ mod mkv_tab;
 mod mp4_tab;
 mod rename_tab;
 mod theme;
+mod tool_check;
 mod widgets;
 mod zip_tab;
 
@@ -17,10 +18,12 @@ use eframe::egui::{self, CentralPanel, ComboBox, Panel};
 
 use dialogs::{ConfirmAction, Dialogs};
 use flatten_tab::FlattenTab;
+use media_download_helper::operations::tools::ExternalTool;
 use mkv_tab::MkvTab;
 use mp4_tab::Mp4Tab;
 use rename_tab::RenameTab;
 use theme::ThemeChoice;
+use tool_check::ToolCheck;
 use zip_tab::ZipTab;
 
 /// Smallest allowed UI zoom factor.
@@ -54,11 +57,11 @@ impl Tab {
 }
 
 /// Whole-application state.
-#[derive(Default)]
 pub struct App {
     active_tab: Tab,
     theme: ThemeChoice,
     dialogs: Dialogs,
+    tools: ToolCheck,
     zip: ZipTab,
     flatten: FlattenTab,
     rename: RenameTab,
@@ -67,15 +70,26 @@ pub struct App {
 }
 
 impl App {
-    /// Create the app and apply the default (dark) theme.
+    /// Create the app, apply the default (dark) theme and start checking for
+    /// the external tools in the background.
     ///
     /// # Arguments
     ///
     /// * `cc` - eframe creation context (gives access to the egui context)
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let app = Self::default();
-        app.theme.apply(&cc.egui_ctx);
-        app
+        let theme = ThemeChoice::default();
+        theme.apply(&cc.egui_ctx);
+        Self {
+            active_tab: Tab::default(),
+            theme,
+            dialogs: Dialogs::default(),
+            tools: ToolCheck::start(&cc.egui_ctx),
+            zip: ZipTab::default(),
+            flatten: FlattenTab::default(),
+            rename: RenameTab::default(),
+            mkv: MkvTab::default(),
+            mp4: Mp4Tab::default(),
+        }
     }
 
     /// Drain every tab's background events, including tabs that are not visible.
@@ -124,14 +138,21 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         apply_ctrl_scroll_zoom(&ctx);
         self.poll_jobs();
+        self.tools.poll();
 
         Panel::top("tab_bar").show(ui, |ui| self.tab_bar(ui));
         CentralPanel::default().show(ui, |ui| match self.active_tab {
             Tab::Zip => self.zip.ui(ui),
             Tab::Flatten => self.flatten.ui(ui, &mut self.dialogs),
             Tab::Rename => self.rename.ui(ui, &mut self.dialogs),
-            Tab::Mkv => self.mkv.ui(ui),
-            Tab::Mp4 => self.mp4.ui(ui),
+            Tab::Mkv => {
+                self.tools.banner_ui(ui, ExternalTool::Mkvmerge);
+                self.mkv.ui(ui);
+            }
+            Tab::Mp4 => {
+                self.tools.banner_ui(ui, ExternalTool::Ffmpeg);
+                self.mp4.ui(ui);
+            }
         });
 
         match self.dialogs.show(&ctx) {

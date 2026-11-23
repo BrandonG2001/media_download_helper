@@ -21,6 +21,7 @@ General UI:
 
 - **Ctrl + mouse wheel** zooms the whole interface (Ctrl + `+` / `-` / `0` also work).
 - Themes: **Dark** (default), **Light**, **Dark Blue**, **Gray** (picker in the top-right corner).
+- **Drag and drop** folders (or an `.mkv` in MKV Muxer > Single File) onto any tab instead of browsing.
 - Long-running work runs on background threads; the window stays responsive.
 
 ---
@@ -33,6 +34,9 @@ General UI:
 |---|---|---|
 | `ffmpeg` | MKV -> MP4 tab | [ffmpeg.org](https://ffmpeg.org/download.html), `winget install ffmpeg`, `apt install ffmpeg` |
 | `mkvmerge` | MKV Muxer tab | Part of [MKVToolNix](https://mkvtoolnix.download/) (`apt install mkvtoolnix`) |
+
+If a tool isn't on `PATH`, set `FFMPEG_PATH` or `MKVMERGE_PATH` in `.env` to its full path (see `.env.example`).
+The app checks for both tools at startup and shows a warning banner on the tab that needs a missing one.
 
 ### OMDb API key
 
@@ -87,6 +91,9 @@ cargo fmt --check
 cargo doc --no-deps --open       # API documentation
 ```
 
+The [CI workflow](.github/workflows/ci.yml) runs these checks on Linux and Windows for every push to `main`
+and every pull request.
+
 Tests use temporary directories and a fake metadata provider, so they never touch your real files
 and need no network, `ffmpeg` or `mkvmerge`.
 
@@ -105,11 +112,13 @@ src/
 │   ├── rename.rs           # RenameOperation + pure preview functions
 │   ├── tv_seasons.rs       # Normalize TV Seasons planner
 │   ├── mkv.rs              # mkvmerge identify / track selection / MuxOperation
+│   ├── tools.rs            # Locating and probing ffmpeg / mkvmerge (PATH or .env override)
 │   └── mp4.rs              # ffmpeg, OMDb client, tagging, ConvertAndTagOperation
 ├── main.rs                 # Binary entry point (loads .env, opens the window)
 └── gui/
     ├── mod.rs              # App: tab bar, theme picker, Ctrl+scroll zoom, dialog routing
     ├── theme.rs            # Dark / Light / Dark Blue / Gray
+    ├── tool_check.rs       # Startup tool check + missing-tool banner
     ├── dialogs.rs          # In-app modal dialogs and confirmations
     ├── job.rs              # Background jobs: log + progress streaming over channels
     ├── widgets.rs          # Shared widgets (virtualised line list, coloured buttons)
@@ -142,6 +151,7 @@ Behaviour matches the Python app, except for these deliberate fixes:
 | ZIP Extractor | Extracted to a temp folder, then moved every file | Streams entries directly to their destination; entries with unsafe paths (`../`) are skipped |
 | MKV Muxer | Commentary flag ignored when a track had no name | Commentary detected by name **or** flag |
 | MKV Muxer | Re-running a batch overwrote existing outputs and re-muxed `_muxed` files into `*_muxed_muxed.mkv` | Existing outputs are skipped (`Skipped (output exists)`) and `*_muxed.mkv` inputs are ignored |
+| MKV Muxer | Single-file output name defaulted to the input name, colliding with it | Defaults to `<name>_muxed` |
 | MKV Muxer | `pymkv2` dependency | Calls `mkvmerge -J` / `mkvmerge` directly |
 | MKV -> MP4 | Failed ffmpeg runs left a partial `.mp4` that later runs skipped | Partial output is deleted on failure |
 | MKV -> MP4 | Tags were only written when a poster downloaded; poster saved to a temp file | Tags always written, cover art added when available; poster kept in memory |
@@ -160,3 +170,14 @@ the executable directly.
 |---|---|
 | 1-15 | Python releases (ZIP extractor through MKV -> MP4 converter) |
 | 15.0.0 (Rust) | Full Rust port with feature parity, Ctrl+scroll zoom and selectable themes |
+
+---
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.

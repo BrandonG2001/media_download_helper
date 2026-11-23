@@ -77,7 +77,7 @@ jobs:
         run: |
           name="media_download_helper-${RELEASE_TAG}-${{ matrix.platform }}-${{ matrix.arch }}"
           mkdir "$name"
-          cp README.md .env.example "$name/"
+          cp README.md .env.example LICENSE-MIT LICENSE-APACHE "$name/"
           if [ "${{ matrix.platform }}" = windows ]; then
             cp "target/${{ matrix.target }}/release/media_download_helper.exe" "$name/"
             archive="$name.zip"

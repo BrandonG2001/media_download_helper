@@ -21,6 +21,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use thiserror::Error;
 
+use super::tools::ExternalTool;
 use super::{
     FileOperation, Outcome, background_command, display_name, list_files_with_extension,
     rename_no_clobber,
@@ -56,7 +57,7 @@ static IMDB_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Error)]
 pub enum Mp4Error {
     /// `ffmpeg` could not be started.
-    #[error("could not run ffmpeg (is it installed and on PATH?): {0}")]
+    #[error("could not run ffmpeg (install it or set FFMPEG_PATH): {0}")]
     FfmpegLaunch(#[source] io::Error),
     /// `ffmpeg` ran but failed; contains its error output.
     #[error("{0}")]
@@ -233,7 +234,7 @@ pub fn ffmpeg_convert(source: &Path, destination: &Path) -> Result<(), Mp4Error>
     if destination.exists() {
         return Ok(());
     }
-    let output = background_command("ffmpeg")
+    let output = background_command(ExternalTool::Ffmpeg.program())
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(source)
         .args(FFMPEG_STREAM_ARGS)

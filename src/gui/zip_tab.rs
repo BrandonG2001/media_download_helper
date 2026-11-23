@@ -9,7 +9,7 @@ use media_download_helper::operations::zip::{ZIP_WORKERS, build_zip_operations};
 
 use super::dialogs::{Dialog, Dialogs};
 use super::job::{Job, Reporter, run_batch};
-use super::widgets::{GO, colored_button, pick_folders};
+use super::widgets::{FileDrop, GO, colored_button, pick_folders};
 
 /// State of the ZIP Extractor tab.
 #[derive(Default)]
@@ -39,14 +39,7 @@ impl ZipTab {
     ///
     /// `true` while files are being dragged over the window (to highlight the drop area).
     fn handle_drag_and_drop(&mut self, ui: &Ui) -> bool {
-        let (hovering, dropped): (bool, Vec<PathBuf>) = ui.ctx().input(|input| {
-            let dropped = input
-                .raw
-                .dropped_files
-                .iter()
-                .map(|file| file.path().to_path_buf());
-            (!input.raw.hovered_files.is_empty(), dropped.collect())
-        });
+        let FileDrop { hovering, dropped } = FileDrop::read(ui);
         if !dropped.is_empty() {
             let (folders, others): (Vec<_>, Vec<_>) =
                 dropped.into_iter().partition(|path| path.is_dir());

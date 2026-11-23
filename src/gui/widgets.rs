@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{Button, Color32, Frame, Label, RichText, ScrollArea, TextStyle, Ui};
+use media_download_helper::operations::has_extension;
 
 /// Fill colour of destructive action buttons (moves, renames).
 pub const DANGER: Color32 = Color32::from_rgb(0xb9, 0x1c, 0x1c);
@@ -94,6 +95,51 @@ pub fn pick_folder(start: Option<&Path>) -> Option<PathBuf> {
 /// The chosen folders; empty if the user cancelled.
 pub fn pick_folders(start: Option<&Path>) -> Vec<PathBuf> {
     dialog_at(start).pick_folders().unwrap_or_default()
+}
+
+/// Files and folders dragged onto the window this frame.
+#[derive(Debug, Default)]
+pub struct FileDrop {
+    /// Something is being dragged over the window right now.
+    pub hovering: bool,
+    /// Paths released onto the window this frame.
+    pub dropped: Vec<PathBuf>,
+}
+
+impl FileDrop {
+    /// Read this frame's drag-and-drop state.
+    pub fn read(ui: &Ui) -> Self {
+        ui.ctx().input(|input| Self {
+            hovering: !input.raw.hovered_files.is_empty(),
+            dropped: input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect(),
+        })
+    }
+
+    /// The first dropped folder, if any.
+    pub fn first_folder(&self) -> Option<PathBuf> {
+        self.dropped.iter().find(|path| path.is_dir()).cloned()
+    }
+
+    /// The first dropped file with the given extension, if any.
+    pub fn first_file_with_extension(&self, extension: &str) -> Option<PathBuf> {
+        self.dropped
+            .iter()
+            .find(|path| has_extension(path, extension) && path.is_file())
+            .cloned()
+    }
+
+    /// Show `hint` in the highlight colour while something is dragged over the window.
+    pub fn hint_ui(&self, ui: &mut Ui, hint: &str) {
+        if self.hovering {
+            let colour = ui.visuals().selection.bg_fill;
+            ui.label(RichText::new(hint).strong().color(colour));
+        }
+    }
 }
 
 /// Text for an optional path label.

@@ -11,7 +11,9 @@ use media_download_helper::operations::{OutcomeSummary, display_name};
 
 use super::dialogs::{ConfirmAction, Dialog, Dialogs};
 use super::job::{Job, problem_report, run_batch};
-use super::widgets::{DANGER, MIN_LIST_HEIGHT, colored_button, line_list, path_label, pick_folder};
+use super::widgets::{
+    DANGER, FileDrop, MIN_LIST_HEIGHT, colored_button, line_list, path_label, pick_folder,
+};
 
 /// Space reserved below the preview for the progress bar and execute button.
 const FOOTER_HEIGHT: f32 = 70.0;
@@ -54,15 +56,18 @@ impl FlattenTab {
     /// Draw the tab.
     pub fn ui(&mut self, ui: &mut Ui, dialogs: &mut Dialogs) {
         let idle = !self.job.is_running();
+        let drop = FileDrop::read(ui);
+        if idle && let Some(folder) = drop.first_folder() {
+            self.set_root(folder);
+        }
+        drop.hint_ui(ui, "Drop a folder to use it as the root folder");
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(idle, Button::new("Select Root Folder"))
                 .clicked()
                 && let Some(folder) = pick_folder(None)
             {
-                self.root = Some(folder);
-                self.operations.clear();
-                self.preview.clear();
+                self.set_root(folder);
             }
             ui.label(path_label(self.root.as_deref(), "No folder selected"));
         });
@@ -107,6 +112,13 @@ impl FlattenTab {
                 self.request_move(dialogs);
             }
         });
+    }
+
+    /// Use `folder` as the root and discard the old preview.
+    fn set_root(&mut self, folder: PathBuf) {
+        self.root = Some(folder);
+        self.operations.clear();
+        self.preview.clear();
     }
 
     /// Scan the root folder and rebuild the planned moves.

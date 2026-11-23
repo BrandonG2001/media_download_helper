@@ -22,7 +22,7 @@ use media_download_helper::operations::{FileOperation, Outcome, OutcomeSummary};
 use super::dialogs::{ConfirmAction, Dialog, Dialogs};
 use super::job::problem_report;
 use super::widgets::{
-    MIN_LIST_HEIGHT, UNDO, colored_button, line_list, path_label, pick_folder, row_height,
+    FileDrop, MIN_LIST_HEIGHT, UNDO, colored_button, line_list, path_label, pick_folder, row_height,
 };
 
 /// Space reserved below the preview for the action buttons.
@@ -155,6 +155,26 @@ impl RenameTab {
     /// Draw the tab.
     pub fn ui(&mut self, ui: &mut Ui, dialogs: &mut Dialogs) {
         let mut changed = false;
+
+        let drop = FileDrop::read(ui);
+        let tv_mode = self.mode == RenameMode::TvSeasons;
+        if let Some(folder) = drop.first_folder() {
+            if tv_mode {
+                self.tv_root = Some(folder);
+            } else {
+                self.folder = Some(folder);
+                self.reload_folder(dialogs);
+            }
+            changed = true;
+        }
+        drop.hint_ui(
+            ui,
+            if tv_mode {
+                "Drop a show folder"
+            } else {
+                "Drop a folder to preview renaming its files"
+            },
+        );
 
         if self.mode != RenameMode::TvSeasons {
             ui.horizontal(|ui| {

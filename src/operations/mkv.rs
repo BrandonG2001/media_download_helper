@@ -13,10 +13,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use thiserror::Error;
 
+use super::tools::ExternalTool;
 use super::{FileOperation, Outcome, background_command, display_name, find_files_recursive};
-
-/// Executable name of the MKVToolNix muxer (must be on `PATH`).
-const MKVMERGE: &str = "mkvmerge";
 
 /// Default number of parallel mux threads in batch mode.
 pub const DEFAULT_MUX_THREADS: usize = 8;
@@ -29,7 +27,7 @@ pub const MUXED_SUFFIX: &str = "_muxed";
 #[derive(Debug, Error)]
 pub enum MkvError {
     /// `mkvmerge` could not be started.
-    #[error("could not run mkvmerge (is MKVToolNix installed and on PATH?): {0}")]
+    #[error("could not run mkvmerge (install MKVToolNix or set MKVMERGE_PATH): {0}")]
     Launch(#[source] io::Error),
     /// `mkvmerge -J` printed something that is not the expected JSON.
     #[error("unexpected mkvmerge output: {0}")]
@@ -334,7 +332,7 @@ struct Identification {
 /// * [`MkvError::Json`] if the output cannot be parsed
 /// * [`MkvError::Identify`] if `mkvmerge` reports that the file is unreadable
 pub fn identify(path: &Path) -> Result<Vec<MkvTrack>, MkvError> {
-    let output = background_command(MKVMERGE)
+    let output = background_command(ExternalTool::Mkvmerge.program())
         .arg("-J")
         .arg(path)
         .output()
@@ -467,7 +465,7 @@ impl MuxOperation {
         if let Some(parent) = self.destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        let output = background_command(MKVMERGE)
+        let output = background_command(ExternalTool::Mkvmerge.program())
             .args(build_mux_args(&self.source, &self.destination, &selection))
             .output()
             .map_err(MkvError::Launch)?;

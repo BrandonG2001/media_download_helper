@@ -9,6 +9,7 @@ pub mod flatten;
 pub mod mkv;
 pub mod mp4;
 pub mod rename;
+pub mod tools;
 pub mod tv_seasons;
 pub mod zip;
 
@@ -318,7 +319,7 @@ pub fn find_files_recursive(dir: &Path, extension: &str) -> Vec<PathBuf> {
 ///
 /// On Windows, a GUI app that spawns a console program would otherwise flash a
 /// terminal window for every call.
-pub(crate) fn background_command(program: &str) -> Command {
+pub(crate) fn background_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     command.stdin(Stdio::null());
     #[cfg(windows)]

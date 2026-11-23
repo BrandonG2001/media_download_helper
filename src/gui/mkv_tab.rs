@@ -7,7 +7,7 @@ use std::thread;
 use eframe::egui::{self, Checkbox, Slider, TextEdit, Ui};
 use media_download_helper::constants::videos_folder;
 use media_download_helper::operations::mkv::{
-    DEFAULT_MUX_THREADS, MAX_MUX_THREADS, MuxConfig, MuxOperation, OutputMode,
+    DEFAULT_MUX_THREADS, MAX_MUX_THREADS, MUXED_SUFFIX, MuxConfig, MuxOperation, OutputMode,
     build_batch_mux_operations, describe_tracks, identify, tagged_output_name,
 };
 use media_download_helper::operations::{
@@ -16,7 +16,7 @@ use media_download_helper::operations::{
 
 use super::dialogs::{Dialog, Dialogs};
 use super::job::{Job, run_batch};
-use super::widgets::{CLEAR, GO, colored_button, line_list, path_label, pick_folder};
+use super::widgets::{CLEAR, FileDrop, GO, colored_button, line_list, path_label, pick_folder};
 
 /// Which sub-view is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,6 +83,13 @@ fn mux_options_ui(ui: &mut Ui, config: &mut MuxConfig, extra: impl FnOnce(&mut U
     });
 }
 
+/// Default single-file output name: `<input stem>_muxed`, so the output never
+/// collides with the input when both are in the same folder.
+fn default_output_base(input: &Path) -> String {
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    format!("{stem}{MUXED_SUFFIX}")
+}
+
 /// A labelled folder row with a Browse button.
 fn folder_row(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>, start: Option<&Path>) {
     ui.horizontal(|ui| {
@@ -124,6 +131,11 @@ impl Default for BatchMux {
 
 impl BatchMux {
     fn ui(&mut self, ui: &mut Ui) {
+        let drop = FileDrop::read(ui);
+        if let Some(folder) = drop.first_folder() {
+            self.input_dir = Some(folder);
+        }
+        drop.hint_ui(ui, "Drop a folder to use it as the input folder");
         folder_row(ui, "Input folder:", &mut self.input_dir, None);
         let output_start = self.output_dir.clone();
         folder_row(
@@ -255,6 +267,11 @@ impl SingleMux {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
+        let drop = FileDrop::read(ui);
+        if let Some(file) = drop.first_file_with_extension("mkv") {
+            self.select_input(ui.ctx(), file);
+        }
+        drop.hint_ui(ui, "Drop an .mkv file to use it as the input file");
         ui.horizontal(|ui| {
             ui.add_sized([110.0, 18.0], egui::Label::new("Input file:"));
             if ui.button("Browse").clicked()
@@ -308,11 +325,7 @@ impl SingleMux {
 
     /// Remember the chosen file, pre-fill the form, and read its tracks in the background.
     fn select_input(&mut self, ctx: &egui::Context, file: PathBuf) {
-        self.output_name = file
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        self.output_name = default_output_base(&file);
         self.output_dir = file.parent().map(Path::to_path_buf);
         self.track_preview = vec!["Reading tracks...".to_owned()];
 
@@ -345,12 +358,11 @@ impl SingleMux {
             self.job.log("[ERROR] No output folder selected");
             return;
         };
-        let stem = input_file.file_stem().unwrap_or_default().to_string_lossy();
         let base = match self.output_name.trim() {
-            "" => stem.as_ref(),
-            name => name,
+            "" => default_output_base(&input_file),
+            name => name.to_owned(),
         };
-        let destination = output_dir.join(tagged_output_name(base, self.imdb_id.trim()));
+        let destination = output_dir.join(tagged_output_name(&base, self.imdb_id.trim()));
         let operation = MuxOperation::new(input_file.clone(), destination, self.config);
 
         self.job.start(ctx, move |reporter| {
@@ -377,5 +389,18 @@ impl SingleMux {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_output_name_never_matches_the_input() {
+        assert_eq!(
+            default_output_base(Path::new("dir/Movie.mkv")),
+            "Movie_muxed"
+        );
     }
 }
