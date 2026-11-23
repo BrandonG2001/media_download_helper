@@ -17,7 +17,7 @@ mod zip_tab;
 
 use eframe::egui::{self, CentralPanel, ComboBox, Panel};
 
-use dialogs::{ConfirmAction, Dialogs};
+use dialogs::{ConfirmAction, Dialogs, SpaceCheckedJob};
 use flatten_tab::FlattenTab;
 use media_download_helper::operations::tools::ExternalTool;
 use mkv_tab::MkvTab;
@@ -167,6 +167,13 @@ impl eframe::App for App {
         match self.dialogs.show(&ctx) {
             Some(ConfirmAction::FlattenMove) => self.flatten.execute(&ctx),
             Some(ConfirmAction::TvRename) => self.rename.execute_tv(&mut self.dialogs),
+            Some(ConfirmAction::StartIgnoringSpace(job)) => match job {
+                SpaceCheckedJob::Zip => self.zip.start(&ctx, true),
+                SpaceCheckedJob::Mp4 => self.mp4.start(&ctx, true),
+                SpaceCheckedJob::MkvBatch | SpaceCheckedJob::MkvSingle => {
+                    self.mkv.start_ignoring_space(&ctx, job);
+                }
+            },
             None => {}
         }
     }

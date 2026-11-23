@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{Button, Frame, ScrollArea, Stroke, Ui};
+use eframe::egui::{self, Button, Frame, ScrollArea, Stroke, Ui};
 use media_download_helper::constants::downloads_folder;
 use media_download_helper::operations::OutcomeSummary;
 use media_download_helper::operations::storage::recommended_workers;
@@ -10,8 +10,8 @@ use media_download_helper::operations::zip::{ZIP_WORKERS, build_zip_operations};
 
 use serde::{Deserialize, Serialize};
 
-use super::dialogs::{Dialog, Dialogs};
-use super::job::{Job, Reporter, run_batch};
+use super::dialogs::{Dialog, Dialogs, SpaceCheckedJob};
+use super::job::{Job, Reporter, has_room, run_batch};
 use super::widgets::{FileDrop, GO, colored_button, pick_folders};
 
 /// State of the ZIP Extractor tab.
@@ -106,17 +106,25 @@ impl ZipTab {
             .add_enabled(can_start, colored_button("Extract ZIPs", GO))
             .clicked()
         {
-            let folders = self.folders.clone();
-            self.job
-                .start(ui.ctx(), move |reporter| extract_all(&folders, reporter));
+            self.start(ui.ctx(), false);
         }
         self.job.progress_ui(ui);
         self.job.log_ui(ui, "zip_log");
     }
 }
 
+impl ZipTab {
+    /// Start extracting; `ignore_space` skips the free-space check.
+    pub fn start(&mut self, ctx: &egui::Context, ignore_space: bool) {
+        let folders = self.folders.clone();
+        self.job.start(ctx, move |reporter| {
+            extract_all(&folders, reporter, ignore_space)
+        });
+    }
+}
+
 /// Job body: extract every archive in every folder on one shared thread pool.
-fn extract_all(folders: &[PathBuf], reporter: &Reporter) {
+fn extract_all(folders: &[PathBuf], reporter: &Reporter, ignore_space: bool) {
     let mut operations = Vec::new();
     for folder in folders {
         match build_zip_operations(folder) {
@@ -129,6 +137,9 @@ fn extract_all(folders: &[PathBuf], reporter: &Reporter) {
             }
             Err(error) => reporter.log(format!("Could not read {}: {error}", folder.display())),
         }
+    }
+    if !has_room(reporter, &operations, ignore_space, SpaceCheckedJob::Zip) {
+        return;
     }
     let workers = recommended_workers(folders.iter().map(PathBuf::as_path), ZIP_WORKERS);
     if workers < ZIP_WORKERS {

@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "media_download_helper"
-version = "15.2.0"
+version = "15.3.0"
 dependencies = [
  "anyhow",
  "dirs",

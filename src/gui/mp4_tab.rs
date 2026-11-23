@@ -12,8 +12,8 @@ use media_download_helper::operations::mp4::{
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
-use super::dialogs::Dialogs;
-use super::job::{Job, run_batch};
+use super::dialogs::{Dialogs, SpaceCheckedJob};
+use super::job::{Job, has_room, run_batch};
 use super::threads::ThreadSetting;
 use super::widgets::{FileDrop, GO, colored_button, pick_folder};
 
@@ -112,13 +112,14 @@ impl Mp4Tab {
             )
             .clicked()
         {
-            self.start(ui.ctx());
+            self.start(ui.ctx(), false);
         }
         self.job.progress_ui(ui);
         self.job.log_ui(ui, "mp4_log");
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    /// Start converting; `ignore_space` skips the free-space check.
+    pub fn start(&mut self, ctx: &egui::Context, ignore_space: bool) {
         let folder = self.folder.trim();
         if folder.is_empty() {
             self.job.log("[ERROR] No source folder selected.");
@@ -147,6 +148,9 @@ impl Mp4Tab {
             };
             if operations.is_empty() {
                 reporter.log("[ERROR] No MKV files found in folder.");
+                return;
+            }
+            if !has_room(reporter, &operations, ignore_space, SpaceCheckedJob::Mp4) {
                 return;
             }
             reporter.log(format!(

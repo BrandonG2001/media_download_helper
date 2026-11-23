@@ -17,7 +17,8 @@ use zip::ZipArchive;
 use zip::result::ZipError;
 
 use super::{
-    CancelToken, FileOperation, Outcome, display_name, list_files_with_extension, rename_no_clobber,
+    CancelToken, FileOperation, Outcome, display_name, file_size, list_files_with_extension,
+    rename_no_clobber,
 };
 
 /// Default number of archives extracted in parallel.
@@ -210,7 +211,30 @@ fn candidate_names(name: &OsStr, zip_stem: &OsStr) -> impl Iterator<Item = OsStr
     [name.to_os_string(), prefixed].into_iter().chain(numbered)
 }
 
+/// Unpacked size of an archive, read from its directory without extracting.
+///
+/// Falls back to the archive's own size when the archive does not record the
+/// sizes up front (streamed ZIPs) or cannot be read.
+///
+/// # Arguments
+///
+/// * `archive` - Path of the `.zip` file
+pub fn extracted_size(archive: &Path) -> u64 {
+    File::open(archive)
+        .ok()
+        .and_then(|file| ZipArchive::new(BufReader::new(file)).ok())
+        .and_then(|zip| zip.decompressed_size())
+        .map_or_else(
+            || file_size(archive),
+            |size| u64::try_from(size).unwrap_or(u64::MAX),
+        )
+}
+
 impl FileOperation for ZipExtractOperation {
+    fn space_needed(&self) -> Option<(&Path, u64)> {
+        Some((&self.destination, extracted_size(&self.source)))
+    }
+
     fn execute(&self, cancel: &CancelToken) -> Outcome {
         let name = display_name(&self.source);
         let result = self
@@ -383,6 +407,18 @@ mod tests {
             "moved file must be rolled back"
         );
         assert!(staging.join("a.txt").exists());
+    }
+
+    #[test]
+    fn extracted_size_reads_the_archive_directory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = dir.path().join("pack.zip");
+        write_zip(
+            &archive,
+            &[("a.txt", &[b'x'; 3000]), ("b.txt", &[b'y'; 500])],
+        );
+
+        assert_eq!(extracted_size(&archive), 3500);
     }
 
     #[test]

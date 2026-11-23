@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use eframe::egui::{self, Grid, RichText, TextEdit, Ui};
+use eframe::egui::{self, Checkbox, Grid, RichText, TextEdit, Ui};
 use media_download_helper::constants::videos_folder;
 use media_download_helper::operations::mkv::{
     COMMON_LANGUAGES, DEFAULT_MUX_THREADS, LanguageSelection, MAX_MUX_THREADS, MUXED_SUFFIX,
@@ -17,8 +17,8 @@ use media_download_helper::operations::{
 
 use serde::{Deserialize, Serialize};
 
-use super::dialogs::{Dialog, Dialogs};
-use super::job::{Job, run_batch};
+use super::dialogs::{Dialog, Dialogs, SpaceCheckedJob};
+use super::job::{Job, has_room, run_batch};
 use super::threads::ThreadSetting;
 use super::widgets::{CLEAR, FileDrop, GO, colored_button, line_list, path_label, pick_folder};
 
@@ -46,6 +46,15 @@ impl MkvTab {
     pub fn poll(&mut self, dialogs: &mut Dialogs) {
         self.batch.job.poll(dialogs);
         self.single.poll(dialogs);
+    }
+
+    /// Start a job again after the user chose to ignore a free-space warning.
+    pub fn start_ignoring_space(&mut self, ctx: &egui::Context, job: SpaceCheckedJob) {
+        match job {
+            SpaceCheckedJob::MkvBatch => self.batch.start(ctx, true),
+            SpaceCheckedJob::MkvSingle => self.single.start(ctx, true),
+            SpaceCheckedJob::Zip | SpaceCheckedJob::Mp4 => {}
+        }
     }
 
     /// Draw the tab.
@@ -98,6 +107,17 @@ fn mux_options_ui(ui: &mut Ui, config: &mut MuxConfig, extra: impl FnOnce(&mut U
             ui.vertical(|ui| {
                 ui.strong("Audio Languages");
                 language_picker_ui(ui, "audio_languages", &mut config.audio_languages);
+                let order = config.audio_languages.ordered_names();
+                if order.len() > 1 {
+                    ui.weak(format!(
+                        "Order (first is the default track): {}",
+                        order.join(", ")
+                    ))
+                    .on_hover_text(
+                        "Languages keep the order you checked them in. Uncheck and re-check \
+                             one to move it to the end.",
+                    );
+                }
                 ui.checkbox(
                     &mut config.require_audio_language,
                     "Skip files with no audio in these languages",
@@ -116,6 +136,13 @@ fn mux_options_ui(ui: &mut Ui, config: &mut MuxConfig, extra: impl FnOnce(&mut U
                 ui.checkbox(
                     &mut config.keep_forced_subtitles,
                     "Keep forced subtitles in any language",
+                );
+                ui.add_enabled(
+                    config.keep_forced_subtitles,
+                    Checkbox::new(
+                        &mut config.default_forced_subtitles,
+                        "Show forced subtitles by default",
+                    ),
                 );
             });
         });
@@ -227,12 +254,12 @@ impl BatchMux {
             )
             .clicked()
         {
-            self.start(ui.ctx());
+            self.start(ui.ctx(), false);
         }
         self.job.log_ui(ui, "mkv_batch_log");
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self, ctx: &egui::Context, ignore_space: bool) {
         let Some(input_dir) = self.input_dir.clone() else {
             self.job.log("[ERROR] No input folder selected");
             return;
@@ -253,6 +280,14 @@ impl BatchMux {
             let operations = build_batch_mux_operations(&input_dir, &output_dir, mode, &config);
             if operations.is_empty() {
                 reporter.log("[ERROR] No MKV files found");
+                return;
+            }
+            if !has_room(
+                reporter,
+                &operations,
+                ignore_space,
+                SpaceCheckedJob::MkvBatch,
+            ) {
                 return;
             }
             reporter.log(format!(
@@ -373,7 +408,7 @@ impl SingleMux {
             .add_enabled(!self.job.is_running(), colored_button("Mux File", GO))
             .clicked()
         {
-            self.start(ui.ctx());
+            self.start(ui.ctx(), false);
         }
 
         ui.strong("Track Preview");
@@ -403,7 +438,7 @@ impl SingleMux {
         self.input_file = Some(file);
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self, ctx: &egui::Context, ignore_space: bool) {
         let Some(input_file) = self.input_file.clone() else {
             self.job.log("[ERROR] No input file selected");
             return;
@@ -424,6 +459,10 @@ impl SingleMux {
         let operation = MuxOperation::new(input_file.clone(), destination, self.config.clone());
 
         self.job.start(ctx, move |reporter| {
+            let single = std::slice::from_ref(&operation);
+            if !has_room(reporter, single, ignore_space, SpaceCheckedJob::MkvSingle) {
+                return;
+            }
             let output_name = display_name(operation.destination());
             reporter.log(format!(
                 "Mux started\n   Input : {}\n   Output: {output_name}",

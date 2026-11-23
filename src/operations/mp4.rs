@@ -8,6 +8,7 @@
 //! 5. Embed cover + title/year/genre/plot tags
 //! 6. Move into a rating subfolder (e.g. `PG-13/`) and strip the IMDb tag
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use thiserror::Error;
 
 use super::tools::ExternalTool;
 use super::{
-    CancelToken, FileOperation, Outcome, background_command, display_name,
+    CancelToken, FileOperation, Outcome, background_command, display_name, file_size,
     list_files_with_extension, output_cancellable, rename_no_clobber,
 };
 
@@ -37,15 +38,29 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const OMDB_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Stream mapping passed to ffmpeg between the input and output paths.
-const FFMPEG_STREAM_ARGS: [&str; 18] = [
-    "-map", "0:v:0", // primary video stream
-    "-map", "0:a?", // all audio streams
-    "-map", "0:s:0?", // first subtitle stream, if present
-    "-map", "-0:t?", // drop attachments (fonts, covers)
-    "-c:v", "copy", "-c:a", "copy", // copy everything by default...
-    "-c:a:0", "aac", "-b:a:0", "640k", // ...but re-encode the first audio track to AAC
-    "-c:s", "mov_text", // MP4-compatible subtitles
+const FFMPEG_STREAM_ARGS: [&str; 16] = [
+    "-map",
+    "0:v:0", // primary video stream
+    "-map",
+    "0:a?", // all audio streams
+    "-map",
+    "0:s:0?", // first subtitle stream, if present
+    "-map",
+    "-0:t?", // drop attachments (fonts, covers)
+    "-c:v",
+    "copy",
+    "-c:a",
+    "copy", // copy video and audio unchanged...
+    "-c:s",
+    "mov_text", // ...and convert subtitles to the MP4 format
+    // Put the index at the front so playback starts immediately when streamed.
+    "-movflags",
+    "+faststart",
 ];
+
+/// Re-encode the first audio track to AAC, for players that only handle AAC.
+/// Skipped when that track is already AAC (see [`first_audio_codec`]).
+const FFMPEG_AAC_REENCODE_ARGS: [&str; 4] = ["-c:a:0", "aac", "-b:a:0", "640k"];
 
 /// IMDb ID embedded in filenames by the MKV Muxer tab, e.g. `[imdbid - tt1234567]`.
 ///
@@ -321,8 +336,13 @@ pub fn ffmpeg_convert(
     command
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(source)
-        .args(FFMPEG_STREAM_ARGS)
-        .arg(destination);
+        .args(FFMPEG_STREAM_ARGS);
+    // Copying an AAC track is near-instant and lossless; re-encoding it is
+    // neither. Unknown codecs (e.g. ffprobe missing) take the safe path.
+    if first_audio_codec(source, cancel).as_deref() != Some("aac") {
+        command.args(FFMPEG_AAC_REENCODE_ARGS);
+    }
+    command.arg(destination);
     let result = match output_cancellable(&mut command, cancel).map_err(Mp4Error::FfmpegLaunch)? {
         Some(output) if output.status.success() => return Ok(()),
         Some(output) => Err(Mp4Error::Ffmpeg(
@@ -333,6 +353,41 @@ pub fn ffmpeg_convert(
     // Best effort: the conversion error (or the cancel) is what gets reported.
     let _ = fs::remove_file(destination);
     result
+}
+
+/// The `ffprobe` that belongs to the configured `ffmpeg`.
+///
+/// A bare program name (found on `PATH`) maps to `ffprobe`; a full path (from
+/// `FFMPEG_PATH`) maps to the `ffprobe` in the same folder, since the two
+/// always ship together.
+fn ffprobe_for(ffmpeg: &OsStr) -> PathBuf {
+    let probe_name = format!("ffprobe{}", std::env::consts::EXE_SUFFIX);
+    match Path::new(ffmpeg).parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder.join(probe_name),
+        _ => PathBuf::from(probe_name),
+    }
+}
+
+/// Codec of the first audio track (e.g. `"aac"`, `"ac3"`), read with `ffprobe`.
+///
+/// # Arguments
+///
+/// * `source` - Media file to inspect
+/// * `cancel` - Stops the probe if the job is cancelled
+///
+/// # Returns
+///
+/// The ffmpeg codec name, or `None` if the file has no audio or ffprobe could
+/// not be run (callers then fall back to re-encoding).
+pub fn first_audio_codec(source: &Path, cancel: &CancelToken) -> Option<String> {
+    let mut command = background_command(ffprobe_for(&ExternalTool::Ffmpeg.program()));
+    command
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(source);
+    let output = output_cancellable(&mut command, cancel).ok()??;
+    let codec = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (output.status.success() && !codec.is_empty()).then_some(codec)
 }
 
 /// Write cover art and OMDb tags into `mp4` in place.
@@ -449,6 +504,14 @@ impl<'a, P: MetadataProvider> ConvertAndTagOperation<'a, P> {
 }
 
 impl<P: MetadataProvider> FileOperation for ConvertAndTagOperation<'_, P> {
+    /// The MP4 is about the size of the MKV; nothing is needed if it already exists.
+    fn space_needed(&self) -> Option<(&Path, u64)> {
+        if self.destination.exists() {
+            return None;
+        }
+        Some((self.destination.parent()?, file_size(&self.source)))
+    }
+
     fn execute(&self, cancel: &CancelToken) -> Outcome {
         let source_name = display_name(&self.source);
         match ffmpeg_convert(&self.source, &self.destination, cancel) {
@@ -612,6 +675,28 @@ mod tests {
 
         assert_eq!(fs::read_dir(dir.path()).expect("list").count(), 0);
         assert_eq!(lookups(&uncached), 2);
+    }
+
+    #[test]
+    fn ffprobe_is_found_next_to_ffmpeg() {
+        let exe = std::env::consts::EXE_SUFFIX;
+        assert_eq!(
+            ffprobe_for(OsStr::new("ffmpeg")),
+            PathBuf::from(format!("ffprobe{exe}"))
+        );
+        assert_eq!(
+            ffprobe_for(OsStr::new("/opt/ffmpeg/bin/ffmpeg")),
+            Path::new("/opt/ffmpeg/bin").join(format!("ffprobe{exe}"))
+        );
+    }
+
+    #[test]
+    fn missing_file_has_no_audio_codec() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert_eq!(
+            first_audio_codec(&dir.path().join("missing.mkv"), &CancelToken::new()),
+            None
+        );
     }
 
     #[test]

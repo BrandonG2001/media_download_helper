@@ -136,6 +136,19 @@ pub trait FileOperation: Sync {
     /// * `cancel` - Long-running operations (external tools) stop early when it
     ///   is cancelled and report a skipped outcome; quick ones may ignore it
     fn execute(&self, cancel: &CancelToken) -> Outcome;
+
+    /// Estimated space this operation will need: `(destination folder, bytes)`.
+    ///
+    /// Used to warn before a job that would fill a drive. The default, `None`,
+    /// means "writes nothing new" (e.g. renames and same-drive moves).
+    fn space_needed(&self) -> Option<(&Path, u64)> {
+        None
+    }
+}
+
+/// Size of a file in bytes, or 0 if it cannot be read (for space estimates).
+pub(crate) fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |metadata| metadata.len())
 }
 
 /// Counts of each [`OperationStatus`] across a batch.
@@ -465,9 +478,27 @@ pub(crate) fn rename_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
 /// Returns [`io::ErrorKind::AlreadyExists`] if `to` exists, or the copy error.
 pub(crate) fn copy_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
     let mut source = File::open(from)?;
+    let source_metadata = source.metadata()?;
     let mut target = File::create_new(to)?;
     io::copy(&mut source, &mut target)?;
-    target.set_permissions(source.metadata()?.permissions())
+    target.set_permissions(source_metadata.permissions())?;
+    // Callers delete the original after this returns, so make sure the copy has
+    // really reached the disk and is complete first.
+    target.sync_all()?;
+    let copied = target.metadata()?.len();
+    if copied != source_metadata.len() {
+        drop(target);
+        // Best effort: the size mismatch is the error worth reporting.
+        let _ = fs::remove_file(to);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "copy is {copied} bytes but the original is {}",
+                source_metadata.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -600,6 +631,19 @@ mod tests {
 
         assert!(output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).starts_with("rustc"));
+    }
+
+    #[test]
+    fn copy_no_clobber_copies_complete_contents() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let from = dir.path().join("from.bin");
+        let to = dir.path().join("to.bin");
+        let data: Vec<u8> = (0..=255).cycle().take(1_000_000).collect();
+        fs::write(&from, &data).expect("write");
+
+        copy_no_clobber(&from, &to).expect("copy");
+
+        assert_eq!(fs::read(&to).expect("read"), data);
     }
 
     #[test]

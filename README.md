@@ -14,7 +14,7 @@ It produces a single self-contained executable with no Python runtime and no ins
 | **ZIP Extractor** | Batch-extracts ZIP archives from one or more folders (multi-select picker or drag-and-drop from your file manager) in parallel, with a live progress bar. Each archive extracts all-or-nothing: a corrupt archive or a cancel leaves the folder untouched, and the ZIP is only deleted on success |
 | **Folder Flattener** | Moves files from nested subfolders up to a root folder, with file-type filters, `(n)` conflict suffixes, and optional empty-folder cleanup |
 | **Rename** | Filename Cleaner, Power Rename (with presets), Prepend / Append, and Normalize TV Seasons, all with live preview and multi-level undo |
-| **MKV Muxer** | Keeps audio and subtitle tracks in the languages you pick (12 common languages plus any ISO 639 code), removes commentary, optionally keeps forced subtitles; batch and single-file modes |
+| **MKV Muxer** | Keeps audio and subtitle tracks in the languages you pick (12 common languages plus any ISO 639 code), ordered by preference with the first audio track as the default; removes commentary, optionally keeps forced subtitles (and shows them by default); batch and single-file modes |
 | **MKV -> MP4** | Converts MKV to MP4 with ffmpeg, fetches OMDb metadata + poster, embeds them, and files the result into rating folders (`PG-13/`, `R/`, ...) |
 
 General UI:
@@ -28,6 +28,10 @@ General UI:
 - **Settings are remembered** between sessions: theme, zoom, window size, the active tab, folders,
   thread counts and options. They are stored per user by eframe (on Windows under
   `%APPDATA%\Media Download Helper`). The OMDb API key is never written there.
+- **Free-space check:** before extracting, muxing or converting, the app estimates how much each
+  destination drive needs and asks before starting a job that would not fit.
+- Every log has a **Save log...** button, and the taskbar entry flashes when a job finishes while
+  the window is in the background.
 - **Hard-drive aware:** when a chosen folder is on a spinning hard drive, thread counts drop to 2
   (parallel access makes HDDs slower); you can still raise them.
 
@@ -183,6 +187,7 @@ Behaviour matches the Python app, except for these deliberate fixes:
 | MKV Muxer | Single-file output name defaulted to the input name, colliding with it | Defaults to `<name>_muxed` |
 | MKV Muxer | `pymkv2` dependency | Calls `mkvmerge -J` / `mkvmerge` directly |
 | MKV -> MP4 | Failed ffmpeg runs left a partial `.mp4` that later runs skipped | Partial output is deleted on failure |
+| MKV -> MP4 | Always re-encoded the first audio track to AAC 640k | Copies it unchanged when it is already AAC (checked with `ffprobe`), which is lossless and much faster |
 | MKV -> MP4 | Tags were only written when a poster downloaded; poster saved to a temp file | Tags always written, cover art added when available; poster kept in memory |
 | MKV -> MP4 | API key hard-coded in source | Read from `.env` / typed in, stored as a secret |
 | Renames / moves | Some paths could silently overwrite an existing file | Never overwrites: uses the OS's atomic no-replace rename; conflicts are reported as skipped |
@@ -195,12 +200,12 @@ the executable directly.
 
 ## Version history
 
-| Version | Change |
-|---|---|
-| 1-15 | Python releases (ZIP extractor through MKV -> MP4 converter) |
-| 15.0.0 (Rust) | Full Rust port with feature parity, Ctrl+scroll zoom and selectable themes |
-| 15.1.0 (Rust) | Cancel button, remembered settings, atomic no-overwrite renames, hard-drive-aware thread counts, tool detection, drag-and-drop on every tab, CI with end-to-end media tests, MIT/Apache-2.0 license |
-| 15.2.0 (Rust) | All-or-nothing ZIP extraction, configurable mux languages and forced subtitles, OMDb lookup cache, app icon and version info, Linux .deb packages |
+Versions 1-15 were the Python app (ZIP extractor through MKV -> MP4 converter). Every Rust release
+is described in [CHANGELOG.md](CHANGELOG.md), which is also the source of the GitHub release notes.
+
+To release: move the **Unreleased** entries under a new `## [X.Y.Z] - YYYY-MM-DD` heading, set the
+same `version` in `Cargo.toml`, and push a `vX.Y.Z` tag. The release workflow refuses to run if the
+tag, `Cargo.toml` and the changelog disagree.
 
 ---
 

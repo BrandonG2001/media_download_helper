@@ -1,6 +1,6 @@
 [package]
 name = "media_download_helper"
-version = "15.2.0"
+version = "15.3.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Desktop GUI to extract, flatten, rename, mux and tag downloaded media"

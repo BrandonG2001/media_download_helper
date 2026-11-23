@@ -15,8 +15,8 @@ use thiserror::Error;
 
 use super::tools::ExternalTool;
 use super::{
-    CancelToken, FileOperation, Outcome, background_command, display_name, find_files_recursive,
-    output_cancellable,
+    CancelToken, FileOperation, Outcome, background_command, display_name, file_size,
+    find_files_recursive, output_cancellable,
 };
 
 /// Default number of parallel mux threads in batch mode.
@@ -79,6 +79,9 @@ struct TrackProperties {
     /// "Forced" flag: subtitles meant to always show (e.g. foreign-language signs).
     #[serde(default)]
     forced_track: bool,
+    /// "Default" flag: the track players pick automatically.
+    #[serde(default)]
+    default_track: bool,
 }
 
 /// One track of an MKV file.
@@ -125,6 +128,11 @@ impl MkvTrack {
     /// Whether the track is flagged as forced.
     pub fn is_forced(&self) -> bool {
         self.properties.forced_track
+    }
+
+    /// Whether the track is flagged as the default of its kind.
+    pub fn is_default(&self) -> bool {
+        self.properties.default_track
     }
 
     /// Whether the track is commentary, judged by its flag or a name containing "comment".
@@ -286,18 +294,42 @@ impl LanguageSelection {
     /// Whether `track` is in one of the selected languages, judged by its
     /// ISO 639-2 code or the primary part of its IETF tag (`en` of `en-US`).
     pub fn matches(&self, track: &MkvTrack) -> bool {
+        self.preference(track).is_some()
+    }
+
+    /// Position of `track`'s language in the selection (0 = first choice), or
+    /// `None` if its language is not selected.
+    fn preference(&self, track: &MkvTrack) -> Option<usize> {
         let ietf_primary = track
             .properties
             .language_ietf
             .as_deref()
             .and_then(|tag| tag.split('-').next());
         let track_codes = [track.language(), ietf_primary];
-        self.codes().any(|selected| {
+        self.codes().position(|selected| {
             track_codes
                 .iter()
                 .flatten()
                 .any(|track_code| codes_match(selected, track_code))
         })
+    }
+
+    /// Selected languages in order of preference, as names where known
+    /// (e.g. `["Japanese", "English", "pol"]`).
+    pub fn ordered_names(&self) -> Vec<&str> {
+        self.codes()
+            .map(|code| {
+                COMMON_LANGUAGES
+                    .iter()
+                    .find(|language| {
+                        language
+                            .codes
+                            .iter()
+                            .any(|known| known.eq_ignore_ascii_case(code))
+                    })
+                    .map_or(code, |language| language.name)
+            })
+            .collect()
     }
 }
 
@@ -314,6 +346,8 @@ pub struct MuxConfig {
     pub subtitle_languages: LanguageSelection,
     /// Keep forced subtitle tracks in any language.
     pub keep_forced_subtitles: bool,
+    /// Mark the first kept forced subtitle track as the default subtitle.
+    pub default_forced_subtitles: bool,
     /// Skip files that have no non-commentary audio in a selected language.
     pub require_audio_language: bool,
 }
@@ -325,6 +359,7 @@ impl Default for MuxConfig {
             include_subtitles: false,
             subtitle_languages: LanguageSelection::of(&["eng"]),
             keep_forced_subtitles: false,
+            default_forced_subtitles: false,
             require_audio_language: true,
         }
     }
@@ -346,24 +381,64 @@ pub fn has_wanted_audio(tracks: &[MkvTrack], languages: &LanguageSelection) -> b
 #[derive(Debug, Default, PartialEq, Eq)]
 struct MuxSelection<'a> {
     video: Vec<&'a MkvTrack>,
+    /// In output order; the first becomes the default audio track.
     audio: Vec<&'a MkvTrack>,
+    /// In output order.
     subtitles: Vec<&'a MkvTrack>,
+    /// Subtitle track to mark as default, if any.
+    default_subtitle: Option<u64>,
 }
 
 /// Choose all video, wanted non-commentary audio, and the wanted subtitles.
+///
+/// Audio and subtitles are ordered by language preference (the order the
+/// languages were chosen in); tracks of the same language keep file order.
 fn select_tracks<'a>(tracks: &'a [MkvTrack], config: &MuxConfig) -> MuxSelection<'a> {
     let of_kind = |kind: TrackKind| tracks.iter().filter(move |track| track.kind == kind);
+    let mut audio: Vec<&MkvTrack> = of_kind(TrackKind::Audio)
+        .filter(|track| config.audio_languages.matches(track) && !track.is_commentary())
+        .collect();
+    // `sort_by_key` is stable, so equal preferences keep their original order.
+    audio.sort_by_key(|track| config.audio_languages.preference(track));
+    let mut subtitles: Vec<&MkvTrack> = of_kind(TrackKind::Subtitles)
+        .filter(|track| {
+            (config.include_subtitles && config.subtitle_languages.matches(track))
+                || (config.keep_forced_subtitles && track.is_forced())
+        })
+        .collect();
+    // Forced-only picks in other languages (`None`) go after the chosen languages.
+    subtitles.sort_by_key(|track| {
+        config
+            .subtitle_languages
+            .preference(track)
+            .unwrap_or(usize::MAX)
+    });
+    let default_subtitle = config
+        .default_forced_subtitles
+        .then(|| {
+            subtitles
+                .iter()
+                .find(|track| track.is_forced())
+                .map(|track| track.id)
+        })
+        .flatten();
     MuxSelection {
         video: of_kind(TrackKind::Video).collect(),
-        audio: of_kind(TrackKind::Audio)
-            .filter(|track| config.audio_languages.matches(track) && !track.is_commentary())
-            .collect(),
-        subtitles: of_kind(TrackKind::Subtitles)
-            .filter(|track| {
-                (config.include_subtitles && config.subtitle_languages.matches(track))
-                    || (config.keep_forced_subtitles && track.is_forced())
-            })
-            .collect(),
+        audio,
+        subtitles,
+        default_subtitle,
+    }
+}
+
+/// Append `--default-track-flag ID:1|0` for every track in `tracks`.
+fn push_default_flags(
+    args: &mut Vec<OsString>,
+    tracks: &[&MkvTrack],
+    is_default: impl Fn(usize, &MkvTrack) -> bool,
+) {
+    for (index, track) in tracks.iter().enumerate() {
+        args.push("--default-track-flag".into());
+        args.push(format!("{}:{}", track.id, u8::from(is_default(index, track))).into());
     }
 }
 
@@ -441,6 +516,11 @@ fn build_mux_args(
         "--no-subtitles",
         None,
     );
+    // Set the default flags explicitly so players pick the preferred tracks.
+    push_default_flags(&mut args, &selection.audio, |index, _| index == 0);
+    push_default_flags(&mut args, &selection.subtitles, |_, track| {
+        selection.default_subtitle == Some(track.id)
+    });
     let ordered = selection
         .video
         .iter()
@@ -645,6 +725,11 @@ impl MuxOperation {
 }
 
 impl FileOperation for MuxOperation {
+    /// The output is at most the size of the input (tracks are only removed).
+    fn space_needed(&self) -> Option<(&Path, u64)> {
+        Some((self.destination.parent()?, file_size(&self.source)))
+    }
+
     fn execute(&self, cancel: &CancelToken) -> Outcome {
         let name = display_name(&self.source);
         self.mux(cancel).unwrap_or_else(|error| match error {
@@ -851,10 +936,48 @@ mod tests {
                 "--track-name",
                 "1:E-AC-3",
                 "--no-subtitles",
+                "--default-track-flag",
+                "1:1",
                 "--track-order",
                 "0:0,0:1",
                 "in.mkv",
             ]
+        );
+    }
+
+    #[test]
+    fn audio_follows_language_preference_and_first_is_default() {
+        let tracks = sample_tracks();
+        let config = MuxConfig {
+            audio_languages: LanguageSelection::of(&["jpn", "eng"]),
+            include_subtitles: true,
+            keep_forced_subtitles: true,
+            default_forced_subtitles: true,
+            ..MuxConfig::default()
+        };
+
+        let selection = select_tracks(&tracks, &config);
+        let args = args_as_strings(&build_mux_args(
+            Path::new("in.mkv"),
+            Path::new("out.mkv"),
+            &selection,
+        ));
+
+        let audio: Vec<_> = selection.audio.iter().map(|track| track.id()).collect();
+        let subtitles: Vec<_> = selection.subtitles.iter().map(|track| track.id()).collect();
+        assert_eq!(audio, [4, 1]);
+        // English subtitle first (a chosen language), then the forced French one.
+        assert_eq!(subtitles, [5, 8]);
+        assert_eq!(selection.default_subtitle, Some(8));
+        let flags: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--default-track-flag")
+            .map(|pair| pair[1].clone())
+            .collect();
+        assert_eq!(flags, ["4:1", "1:0", "5:0", "8:1"]);
+        assert_eq!(
+            config.audio_languages.ordered_names(),
+            ["Japanese", "English"]
         );
     }
 

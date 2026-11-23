@@ -4,13 +4,15 @@
 //! Tk thread. Here a worker thread sends [`JobEvent`]s through a channel, and
 //! the UI drains the channel once per frame in [`Job::poll`].
 
+use std::fs;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use eframe::egui::{self, Button, ProgressBar, Ui};
+use media_download_helper::operations::storage::{format_bytes, space_shortfalls};
 use media_download_helper::operations::{CancelToken, FileOperation, Outcome, run_operations};
 
-use super::dialogs::{Dialog, Dialogs};
+use super::dialogs::{ConfirmAction, Dialog, Dialogs, SpaceCheckedJob};
 use super::widgets::line_list;
 
 /// A message from a worker thread to the UI.
@@ -130,7 +132,21 @@ impl Job {
         };
         self.done = 0;
         self.total = 0;
-        let handle = thread::spawn(move || work(&reporter));
+        let handle = thread::spawn(move || {
+            work(&reporter);
+            // Flash the taskbar entry if the user switched to another window
+            // while the job ran (`focused` is `None` when unknown).
+            let focused = reporter
+                .ctx
+                .input(|input| input.viewport().focused.unwrap_or(true));
+            if !focused {
+                reporter
+                    .ctx
+                    .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
+            }
+        });
         self.running = Some(Running {
             receiver,
             handle,
@@ -213,10 +229,97 @@ impl Job {
         });
     }
 
-    /// Draw the scrolling log, filling the remaining space.
-    pub fn log_ui(&self, ui: &mut Ui, id_salt: &str) {
+    /// Draw the scrolling log with a "Save log..." button, filling the remaining space.
+    ///
+    /// # Arguments
+    ///
+    /// * `ui` - Parent UI
+    /// * `id_salt` - Unique ID for the list; also the suggested file name
+    pub fn log_ui(&mut self, ui: &mut Ui, id_salt: &str) {
+        if !self.log.is_empty()
+            && ui
+                .small_button("Save log...")
+                .on_hover_text("Save this log as a text file")
+                .clicked()
+        {
+            self.save_log(id_salt);
+        }
         line_list(ui, id_salt, &self.log, true, f32::INFINITY);
     }
+
+    /// The log as text, one entry per line.
+    fn log_text(&self) -> String {
+        let mut text = self.log.join("\n");
+        text.push('\n');
+        text
+    }
+
+    /// Ask for a file name and write the log there.
+    fn save_log(&mut self, name: &str) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{name}.txt"))
+            .add_filter("Text file", &["txt"])
+            .save_file()
+        else {
+            return;
+        };
+        if let Err(error) = fs::write(&path, self.log_text()) {
+            self.log.push(format!(
+                "[ERROR] Could not save the log to {}: {error}",
+                path.display()
+            ));
+        }
+    }
+}
+
+/// Check that the destination drives have room for a job.
+///
+/// If they do not, the shortfall is logged and a "start anyway?" dialog is
+/// queued; answering Yes starts the job again with `ignore_space` set.
+///
+/// # Arguments
+///
+/// * `reporter` - Progress sink of the current job
+/// * `operations` - The job's planned operations (they report their space needs)
+/// * `ignore_space` - Skip the check (the user already chose to go ahead)
+/// * `job` - Which job to restart if the user goes ahead
+///
+/// # Returns
+///
+/// `true` if the job may run now.
+pub fn has_room<O: FileOperation>(
+    reporter: &Reporter,
+    operations: &[O],
+    ignore_space: bool,
+    job: SpaceCheckedJob,
+) -> bool {
+    if ignore_space {
+        return true;
+    }
+    let shortfalls = space_shortfalls(operations.iter().filter_map(FileOperation::space_needed));
+    if shortfalls.is_empty() {
+        return true;
+    }
+    let details: Vec<String> = shortfalls
+        .iter()
+        .map(|shortfall| {
+            format!(
+                "{} needs about {} but only {} is free.",
+                shortfall.drive.display(),
+                format_bytes(shortfall.needed),
+                format_bytes(shortfall.available)
+            )
+        })
+        .collect();
+    for line in &details {
+        reporter.log(format!("[WARNING] {line}"));
+    }
+    reporter.dialog(Dialog::confirm(
+        ConfirmAction::StartIgnoringSpace(job),
+        "Not enough free space",
+        format!("{}\n\nStart anyway?", details.join("\n")),
+    ));
+    false
 }
 
 /// Run a batch of operations from inside a job, streaming each result.
@@ -306,6 +409,14 @@ mod tests {
             .map(|index| Outcome::error(index.to_string()))
             .collect();
         assert!(problem_report(&outcomes).ends_with("\n... and 5 more"));
+    }
+
+    #[test]
+    fn saved_log_has_one_line_per_entry() {
+        let mut job = Job::default();
+        job.log("first\nsecond");
+        job.log("third");
+        assert_eq!(job.log_text(), "first\nsecond\nthird\n");
     }
 
     #[test]

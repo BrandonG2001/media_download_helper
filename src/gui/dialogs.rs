@@ -14,6 +14,21 @@ pub enum ConfirmAction {
     FlattenMove,
     /// Execute the planned TV season renames.
     TvRename,
+    /// Start a job again although its free-space check failed.
+    StartIgnoringSpace(SpaceCheckedJob),
+}
+
+/// Jobs that check for free disk space before they start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceCheckedJob {
+    /// ZIP Extractor.
+    Zip,
+    /// MKV Muxer, batch mode.
+    MkvBatch,
+    /// MKV Muxer, single-file mode.
+    MkvSingle,
+    /// MKV -> MP4 converter.
+    Mp4,
 }
 
 /// Visual style and buttons of a dialog.
