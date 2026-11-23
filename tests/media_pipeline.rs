@@ -205,10 +205,32 @@ fn convert_tags_and_organizes_the_mp4() {
     let tag = mp4ameta::Tag::read_from_path(&final_path).expect("read tags");
     assert_eq!(tag.title(), Some("The Matrix"));
     assert_eq!(tag.year(), Some("1999"));
-    // All three audio tracks and the subtitle survive the conversion.
-    let tracks = identify(&final_path, &CancelToken::new()).expect("identify mp4");
-    assert_eq!(tracks_of(&tracks, TrackKind::Audio).len(), 3);
-    assert_eq!(tracks_of(&tracks, TrackKind::Subtitles).len(), 1);
+    // All three audio tracks survive (the first re-encoded to AAC) and the
+    // subtitle becomes MP4 timed text.
+    assert_eq!(stream_codecs(&final_path, "a"), ["aac", "aac", "aac"]);
+    assert_eq!(stream_codecs(&final_path, "s"), ["mov_text"]);
+}
+
+/// Codec names of the streams of one type (`a` audio, `s` subtitles) via ffprobe.
+///
+/// ffprobe is used rather than `mkvmerge -J` because older MKVToolNix releases
+/// (e.g. Ubuntu 22.04's) do not list MP4 timed-text subtitle tracks.
+fn stream_codecs(file: &Path, stream_type: &str) -> Vec<String> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", stream_type])
+        .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .expect("ffprobe should start");
+    assert!(
+        output.status.success(),
+        "ffprobe failed on {}",
+        file.display()
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 #[test]
