@@ -13,7 +13,7 @@ use thiserror::Error;
 use zip::ZipArchive;
 use zip::result::ZipError;
 
-use super::{FileOperation, Outcome, display_name, list_files_with_extension};
+use super::{CancelToken, FileOperation, Outcome, display_name, list_files_with_extension};
 
 /// Default number of archives extracted in parallel.
 pub const ZIP_WORKERS: usize = 12;
@@ -113,7 +113,9 @@ fn create_with_fallback(target: &Path, zip_stem: &OsStr) -> io::Result<File> {
 }
 
 impl FileOperation for ZipExtractOperation {
-    fn execute(&self) -> Outcome {
+    // Archives are not interrupted midway: cancelling stops the batch
+    // between archives, so no archive is left half-extracted by a cancel.
+    fn execute(&self, _cancel: &CancelToken) -> Outcome {
         let name = display_name(&self.source);
         let result = self
             .extract()
@@ -172,7 +174,8 @@ mod tests {
         let archive = dir.path().join("pack.zip");
         write_zip(&archive, &[("a.txt", b"alpha"), ("sub/b.txt", b"beta")]);
 
-        let outcome = ZipExtractOperation::new(archive.clone(), dir.path().to_path_buf()).execute();
+        let outcome = ZipExtractOperation::new(archive.clone(), dir.path().to_path_buf())
+            .execute(&CancelToken::new());
 
         assert_eq!(outcome.status(), OperationStatus::Success);
         assert_eq!(fs::read(dir.path().join("a.txt")).expect("a"), b"alpha");
@@ -187,7 +190,7 @@ mod tests {
         let archive = dir.path().join("pack.zip");
         write_zip(&archive, &[("a.txt", b"from zip")]);
 
-        ZipExtractOperation::new(archive, dir.path().to_path_buf()).execute();
+        ZipExtractOperation::new(archive, dir.path().to_path_buf()).execute(&CancelToken::new());
 
         assert_eq!(fs::read(dir.path().join("a.txt")).expect("a"), b"original");
         assert_eq!(
@@ -202,7 +205,8 @@ mod tests {
         let archive = dir.path().join("broken.zip");
         fs::write(&archive, b"definitely not a zip").expect("write");
 
-        let outcome = ZipExtractOperation::new(archive.clone(), dir.path().to_path_buf()).execute();
+        let outcome = ZipExtractOperation::new(archive.clone(), dir.path().to_path_buf())
+            .execute(&CancelToken::new());
 
         assert_eq!(outcome.status(), OperationStatus::Error);
         assert!(outcome.message().starts_with("BAD ZIP: broken.zip"));

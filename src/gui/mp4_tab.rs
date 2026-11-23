@@ -1,28 +1,37 @@
 //! "MKV -> MP4" tab: convert, fetch OMDb metadata, embed cover art, organize.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Slider, TextEdit, Ui};
+use eframe::egui::{self, TextEdit, Ui};
 use media_download_helper::constants::{OMDB_API_KEY_ENV, downloads_folder};
 use media_download_helper::operations::OutcomeSummary;
 use media_download_helper::operations::mp4::{
     DEFAULT_CONVERT_WORKERS, MAX_CONVERT_WORKERS, OmdbClient, build_convert_operations,
 };
 use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
 
 use super::dialogs::Dialogs;
 use super::job::{Job, run_batch};
+use super::threads::ThreadSetting;
 use super::widgets::{FileDrop, GO, colored_button, pick_folder};
 
 /// State of the MKV -> MP4 tab.
+/// Saved between sessions (see `App::save`); fields marked `#[serde(skip)]` are
+/// runtime-only and come back from `Default` on load.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
 pub struct Mp4Tab {
     folder: String,
     /// Plain `String` because the text box edits it in place; it is wrapped in
-    /// a `SecretString` before it leaves the UI.
+    /// a `SecretString` before it leaves the UI. Never saved to the settings file.
+    #[serde(skip)]
     api_key: String,
+    #[serde(skip)]
     show_key: bool,
-    workers: usize,
+    workers: ThreadSetting,
     skip_without_imdb: bool,
+    #[serde(skip)]
     job: Job,
 }
 
@@ -34,7 +43,7 @@ impl Default for Mp4Tab {
             folder: String::new(),
             api_key: std::env::var(OMDB_API_KEY_ENV).unwrap_or_default(),
             show_key: false,
-            workers: DEFAULT_CONVERT_WORKERS,
+            workers: ThreadSetting::new(DEFAULT_CONVERT_WORKERS),
             skip_without_imdb: true,
             job,
         }
@@ -50,19 +59,27 @@ impl Mp4Tab {
     /// Draw the tab.
     pub fn ui(&mut self, ui: &mut Ui) {
         let drop = FileDrop::read(ui);
+        let mut folder_changed = false;
         if let Some(folder) = drop.first_folder() {
             self.folder = folder.display().to_string();
+            folder_changed = true;
         }
         drop.hint_ui(ui, "Drop a folder to use it as the source folder");
         ui.horizontal(|ui| {
             ui.add_sized([110.0, 18.0], egui::Label::new("Source folder:"));
-            ui.add(TextEdit::singleline(&mut self.folder).desired_width(600.0));
+            let typed = ui.add(TextEdit::singleline(&mut self.folder).desired_width(600.0));
+            folder_changed |= typed.lost_focus() && typed.changed();
             if ui.button("Browse").clicked()
                 && let Some(folder) = pick_folder(Some(&downloads_folder()))
             {
                 self.folder = folder.display().to_string();
+                folder_changed = true;
             }
         });
+        if folder_changed {
+            let folder = Path::new(self.folder.trim());
+            self.workers.adapt_to([folder], DEFAULT_CONVERT_WORKERS);
+        }
         ui.horizontal(|ui| {
             ui.add_sized([110.0, 18.0], egui::Label::new("OMDb API key:"));
             ui.add(
@@ -75,12 +92,7 @@ impl Mp4Tab {
         });
 
         ui.horizontal_top(|ui| {
-            ui.group(|ui| {
-                ui.vertical(|ui| {
-                    ui.strong("Max Workers");
-                    ui.add(Slider::new(&mut self.workers, 1..=MAX_CONVERT_WORKERS));
-                });
-            });
+            self.workers.ui(ui, "Max Workers", MAX_CONVERT_WORKERS);
             ui.group(|ui| {
                 ui.vertical(|ui| {
                     ui.strong("Options");
@@ -118,7 +130,7 @@ impl Mp4Tab {
         }
         let folder = PathBuf::from(folder);
         let api_key = SecretString::from(api_key);
-        let (workers, skip_without_imdb) = (self.workers, self.skip_without_imdb);
+        let (workers, skip_without_imdb) = (self.workers.get(), self.skip_without_imdb);
 
         self.job.start(ctx, move |reporter| {
             let client = OmdbClient::new(api_key);
@@ -145,5 +157,22 @@ impl Mp4Tab {
                 reporter.log(format!("Batch complete - {summary}"));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_key_is_never_saved() {
+        let tab = Mp4Tab {
+            api_key: "top-secret-key".to_owned(),
+            ..Mp4Tab::default()
+        };
+
+        let saved = serde_json::to_string(&tab).expect("serialize");
+
+        assert!(!saved.contains("top-secret-key"));
     }
 }

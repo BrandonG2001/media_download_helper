@@ -1,9 +1,10 @@
 //! Colour themes: Dark (default), Light, Dark Blue and Gray.
 
 use eframe::egui::{Color32, Context, Theme, Visuals};
+use serde::{Deserialize, Serialize};
 
 /// A selectable colour theme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeChoice {
     /// egui's standard dark theme.
     #[default]

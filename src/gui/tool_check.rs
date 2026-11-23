@@ -9,7 +9,9 @@ use media_download_helper::operations::tools::ExternalTool;
 /// Which external tools could not be started.
 ///
 /// The check spawns each tool once, so it runs on a background thread and the
-/// result arrives through a channel a moment after launch.
+/// result arrives through a channel a moment after launch. The `Default` value
+/// has not checked anything yet; [`ToolCheck::start`] begins a check.
+#[derive(Default)]
 pub struct ToolCheck {
     receiver: Option<Receiver<Vec<ExternalTool>>>,
     missing: Vec<ExternalTool>,

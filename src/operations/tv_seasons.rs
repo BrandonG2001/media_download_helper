@@ -10,13 +10,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::rename::RenameOperation;
 use super::{display_name, split_name};
 
 /// Settings for building a TV rename plan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// Missing fields (e.g. from an older settings file) fall back to `Default`.
+#[serde(default)]
 pub struct TvSeasonsConfig {
     /// How many trailing digits of the stem hold the episode number.
     pub input_digits: usize,

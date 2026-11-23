@@ -11,7 +11,6 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -23,8 +22,8 @@ use thiserror::Error;
 
 use super::tools::ExternalTool;
 use super::{
-    FileOperation, Outcome, background_command, display_name, list_files_with_extension,
-    rename_no_clobber,
+    CancelToken, FileOperation, Outcome, background_command, display_name,
+    list_files_with_extension, output_cancellable, rename_no_clobber,
 };
 
 /// Default number of files converted in parallel.
@@ -74,6 +73,9 @@ pub enum Mp4Error {
     /// Filesystem failure.
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// The job was cancelled while ffmpeg was running.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Convert a `ureq` error into [`Mp4Error::Http`] without leaking the API key.
@@ -230,26 +232,31 @@ fn collapse_whitespace(text: &str) -> String {
 ///
 /// * [`Mp4Error::FfmpegLaunch`] if ffmpeg is not installed
 /// * [`Mp4Error::Ffmpeg`] with ffmpeg's error output if the conversion fails
-pub fn ffmpeg_convert(source: &Path, destination: &Path) -> Result<(), Mp4Error> {
+/// * [`Mp4Error::Cancelled`] if `cancel` fired while ffmpeg was running
+pub fn ffmpeg_convert(
+    source: &Path,
+    destination: &Path,
+    cancel: &CancelToken,
+) -> Result<(), Mp4Error> {
     if destination.exists() {
         return Ok(());
     }
-    let output = background_command(ExternalTool::Ffmpeg.program())
+    let mut command = background_command(ExternalTool::Ffmpeg.program());
+    command
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(source)
         .args(FFMPEG_STREAM_ARGS)
-        .arg(destination)
-        .stdout(Stdio::null())
-        .output()
-        .map_err(Mp4Error::FfmpegLaunch)?;
-    if output.status.success() {
-        return Ok(());
-    }
-    // Best effort: the conversion error below is the one worth reporting.
+        .arg(destination);
+    let result = match output_cancellable(&mut command, cancel).map_err(Mp4Error::FfmpegLaunch)? {
+        Some(output) if output.status.success() => return Ok(()),
+        Some(output) => Err(Mp4Error::Ffmpeg(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        )),
+        None => Err(Mp4Error::Cancelled),
+    };
+    // Best effort: the conversion error (or the cancel) is what gets reported.
     let _ = fs::remove_file(destination);
-    Err(Mp4Error::Ffmpeg(
-        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-    ))
+    result
 }
 
 /// Write cover art and OMDb tags into `mp4` in place.
@@ -366,10 +373,18 @@ impl<'a, P: MetadataProvider> ConvertAndTagOperation<'a, P> {
 }
 
 impl<P: MetadataProvider> FileOperation for ConvertAndTagOperation<'_, P> {
-    fn execute(&self) -> Outcome {
+    fn execute(&self, cancel: &CancelToken) -> Outcome {
         let source_name = display_name(&self.source);
-        if let Err(error) = ffmpeg_convert(&self.source, &self.destination) {
-            return Outcome::error(format!("[ERROR] Conversion failed: {source_name}\n{error}"));
+        match ffmpeg_convert(&self.source, &self.destination, cancel) {
+            Ok(()) => {}
+            Err(Mp4Error::Cancelled) => {
+                return Outcome::skipped(format!("[SKIP] Cancelled: {source_name}"));
+            }
+            Err(error) => {
+                return Outcome::error(format!(
+                    "[ERROR] Conversion failed: {source_name}\n{error}"
+                ));
+            }
         }
 
         let Some(imdb_id) = extract_imdb_id(&source_name) else {
@@ -514,7 +529,8 @@ mod tests {
             )),
         };
 
-        let outcome = ConvertAndTagOperation::new(source, &provider, true).execute();
+        let outcome =
+            ConvertAndTagOperation::new(source, &provider, true).execute(&CancelToken::new());
 
         assert_eq!(outcome.status(), OperationStatus::Success);
         assert!(
@@ -536,9 +552,12 @@ mod tests {
         }
         let provider = FakeProvider { metadata: None };
 
-        let skipped = ConvertAndTagOperation::new(untagged.clone(), &provider, true).execute();
-        let converted = ConvertAndTagOperation::new(untagged, &provider, false).execute();
-        let lookup_failed = ConvertAndTagOperation::new(tagged, &provider, true).execute();
+        let skipped = ConvertAndTagOperation::new(untagged.clone(), &provider, true)
+            .execute(&CancelToken::new());
+        let converted =
+            ConvertAndTagOperation::new(untagged, &provider, false).execute(&CancelToken::new());
+        let lookup_failed =
+            ConvertAndTagOperation::new(tagged, &provider, true).execute(&CancelToken::new());
 
         assert_eq!(skipped.status(), OperationStatus::Skipped);
         assert_eq!(converted.status(), OperationStatus::Success);

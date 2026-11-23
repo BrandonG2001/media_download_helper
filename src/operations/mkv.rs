@@ -10,11 +10,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::tools::ExternalTool;
-use super::{FileOperation, Outcome, background_command, display_name, find_files_recursive};
+use super::{
+    CancelToken, FileOperation, Outcome, background_command, display_name, find_files_recursive,
+    output_cancellable,
+};
 
 /// Default number of parallel mux threads in batch mode.
 pub const DEFAULT_MUX_THREADS: usize = 8;
@@ -41,6 +44,9 @@ pub enum MkvError {
     /// Creating the output folder failed.
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// The job was cancelled while `mkvmerge` was running.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Kind of a track as reported by `mkvmerge -J`.
@@ -134,7 +140,7 @@ fn is_english(language: &str) -> bool {
 }
 
 /// Which audio languages to keep.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioLanguages {
     /// Keep English (`eng` / `en`) audio.
     pub english: bool,
@@ -155,7 +161,9 @@ impl AudioLanguages {
 }
 
 /// Track-selection settings shared by batch and single-file muxing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+// Missing fields (e.g. from an older settings file) fall back to `Default`.
+#[serde(default)]
 pub struct MuxConfig {
     /// Audio languages to keep.
     pub languages: AudioLanguages,
@@ -331,12 +339,13 @@ struct Identification {
 /// * [`MkvError::Launch`] if `mkvmerge` is not installed
 /// * [`MkvError::Json`] if the output cannot be parsed
 /// * [`MkvError::Identify`] if `mkvmerge` reports that the file is unreadable
-pub fn identify(path: &Path) -> Result<Vec<MkvTrack>, MkvError> {
-    let output = background_command(ExternalTool::Mkvmerge.program())
-        .arg("-J")
-        .arg(path)
-        .output()
-        .map_err(MkvError::Launch)?;
+/// * [`MkvError::Cancelled`] if `cancel` fired while `mkvmerge` was running
+pub fn identify(path: &Path, cancel: &CancelToken) -> Result<Vec<MkvTrack>, MkvError> {
+    let mut command = background_command(ExternalTool::Mkvmerge.program());
+    command.arg("-J").arg(path);
+    let output = output_cancellable(&mut command, cancel)
+        .map_err(MkvError::Launch)?
+        .ok_or(MkvError::Cancelled)?;
     let identification: Identification = serde_json::from_slice(&output.stdout)?;
     if !identification.errors.is_empty() {
         return Err(MkvError::Identify(identification.errors.join("; ")));
@@ -445,7 +454,7 @@ impl MuxOperation {
         &self.destination
     }
 
-    fn mux(&self) -> Result<Outcome, MkvError> {
+    fn mux(&self, cancel: &CancelToken) -> Result<Outcome, MkvError> {
         let name = display_name(&self.source);
         // mkvmerge silently replaces an existing output file, so check first.
         // Done before `identify` so re-runs skip finished files without any work.
@@ -455,7 +464,7 @@ impl MuxOperation {
                 display_name(&self.destination)
             )));
         }
-        let tracks = identify(&self.source)?;
+        let tracks = identify(&self.source, cancel)?;
         if self.config.require_english && !has_required_english_audio(&tracks) {
             return Ok(Outcome::skipped(format!(
                 "Skipped (no English audio): {name}"
@@ -465,10 +474,15 @@ impl MuxOperation {
         if let Some(parent) = self.destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        let output = background_command(ExternalTool::Mkvmerge.program())
-            .args(build_mux_args(&self.source, &self.destination, &selection))
-            .output()
-            .map_err(MkvError::Launch)?;
+        let mut command = background_command(ExternalTool::Mkvmerge.program());
+        command.args(build_mux_args(&self.source, &self.destination, &selection));
+        let Some(output) = output_cancellable(&mut command, cancel).map_err(MkvError::Launch)?
+        else {
+            // Killed midway: remove the half-written file so it is not mistaken
+            // for a finished one (best effort; the cancel is what gets reported).
+            let _ = fs::remove_file(&self.destination);
+            return Err(MkvError::Cancelled);
+        };
         // mkvmerge exit codes: 0 = OK, 1 = finished with warnings, 2 = error.
         if !matches!(output.status.code(), Some(0 | 1)) {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -491,18 +505,17 @@ impl MuxOperation {
 }
 
 impl FileOperation for MuxOperation {
-    fn execute(&self) -> Outcome {
-        self.mux().unwrap_or_else(|error| {
-            Outcome::error(format!(
-                "Error muxing {}: {error}",
-                display_name(&self.source)
-            ))
+    fn execute(&self, cancel: &CancelToken) -> Outcome {
+        let name = display_name(&self.source);
+        self.mux(cancel).unwrap_or_else(|error| match error {
+            MkvError::Cancelled => Outcome::skipped(format!("Cancelled: {name}")),
+            other => Outcome::error(format!("Error muxing {name}: {other}")),
         })
     }
 }
 
 /// Where batch mode writes its output files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum OutputMode {
     /// Mirror the input folder tree inside a separate output folder.
     #[default]
@@ -735,8 +748,8 @@ mod tests {
         fs::write(&source, b"source").expect("write");
         fs::write(&destination, b"earlier result").expect("write");
 
-        let outcome =
-            MuxOperation::new(source, destination.clone(), MuxConfig::default()).execute();
+        let outcome = MuxOperation::new(source, destination.clone(), MuxConfig::default())
+            .execute(&CancelToken::new());
 
         assert_eq!(
             outcome.status(),

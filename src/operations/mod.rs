@@ -4,11 +4,13 @@
 //! performs one filesystem action and returns an [`Outcome`]. [`run_operations`]
 //! runs a batch of operations on a bounded thread pool and reports each result
 //! as soon as it finishes (like Python's `ThreadPoolExecutor` + `as_completed`).
+//! A [`CancelToken`] stops a batch early and kills running external tools.
 
 pub mod flatten;
 pub mod mkv;
 pub mod mp4;
 pub mod rename;
+pub mod storage;
 pub mod tools;
 pub mod tv_seasons;
 pub mod zip;
@@ -16,10 +18,14 @@ pub mod zip;
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 // `prelude::*` brings rayon's `.par_iter()` extension methods into scope.
 use rayon::prelude::*;
@@ -89,18 +95,47 @@ impl Outcome {
     }
 }
 
+/// A shared "please stop" flag for a running batch.
+///
+/// Cloning is cheap (an `Arc`, i.e. a reference-counted pointer, like sharing
+/// one Python object between threads), and every clone sees the same flag.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    /// Create a token that is not cancelled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request cancellation. Every clone of this token observes it.
+    pub fn cancel(&self) {
+        // `Relaxed` is enough: the flag carries no other data that must be visible with it.
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// One self-contained filesystem action.
 ///
-/// All configuration is supplied at construction time so `execute` takes no
-/// arguments. The `Sync` bound means a shared reference can be used from
-/// several threads at once, which is what lets [`run_operations`] fan
-/// operations out over a thread pool.
+/// All configuration is supplied at construction time. The `Sync` bound means
+/// a shared reference can be used from several threads at once, which is what
+/// lets [`run_operations`] fan operations out over a thread pool.
 pub trait FileOperation: Sync {
     /// Perform the action and describe what happened.
     ///
     /// Never panics on I/O failure; failures are reported as an
     /// [`OperationStatus::Error`] outcome instead.
-    fn execute(&self) -> Outcome;
+    ///
+    /// # Arguments
+    ///
+    /// * `cancel` - Long-running operations (external tools) stop early when it
+    ///   is cancelled and report a skipped outcome; quick ones may ignore it
+    fn execute(&self, cancel: &CancelToken) -> Outcome;
 }
 
 /// Counts of each [`OperationStatus`] across a batch.
@@ -159,17 +194,20 @@ pub enum RunError {
 /// Execute `operations` concurrently on at most `max_workers` threads.
 ///
 /// `on_complete` is called (from a worker thread) as soon as each operation
-/// finishes, so the caller can stream progress to the UI.
+/// finishes, so the caller can stream progress to the UI. Once `cancel` is
+/// cancelled, operations that have not started yet are not started.
 ///
 /// # Arguments
 ///
 /// * `operations` - The operations to run
 /// * `max_workers` - Upper bound on worker threads (clamped to `1..=operations.len()`)
+/// * `cancel` - Stops the batch early when cancelled
 /// * `on_complete` - Callback invoked with every outcome, in completion order
 ///
 /// # Returns
 ///
-/// One outcome per operation, in the same order as `operations`.
+/// The outcomes of the operations that ran, in the same relative order as
+/// `operations`. Without cancellation there is one outcome per operation.
 ///
 /// # Errors
 ///
@@ -178,22 +216,25 @@ pub enum RunError {
 /// # Examples
 ///
 /// ```
-/// use media_download_helper::operations::{run_operations, FileOperation, Outcome};
+/// use media_download_helper::operations::{
+///     run_operations, CancelToken, FileOperation, Outcome,
+/// };
 ///
 /// struct Noop;
 /// impl FileOperation for Noop {
-///     fn execute(&self) -> Outcome {
+///     fn execute(&self, _cancel: &CancelToken) -> Outcome {
 ///         Outcome::success("done")
 ///     }
 /// }
 ///
-/// let outcomes = run_operations(&[Noop, Noop], 4, |_| {})?;
+/// let outcomes = run_operations(&[Noop, Noop], 4, &CancelToken::new(), |_| {})?;
 /// assert_eq!(outcomes.len(), 2);
 /// # Ok::<(), media_download_helper::operations::RunError>(())
 /// ```
 pub fn run_operations<O, F>(
     operations: &[O],
     max_workers: usize,
+    cancel: &CancelToken,
     on_complete: F,
 ) -> Result<Vec<Outcome>, RunError>
 where
@@ -212,10 +253,13 @@ where
     Ok(pool.install(|| {
         operations
             .par_iter()
-            .map(|operation| {
-                let outcome = operation.execute();
+            .filter_map(|operation| {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let outcome = operation.execute(cancel);
                 on_complete(&outcome);
-                outcome
+                Some(outcome)
             })
             .collect()
     }))
@@ -332,22 +376,98 @@ pub(crate) fn background_command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
-/// Rename `from` to `to`, refusing to overwrite an existing file.
+/// Shortest and longest pause between checks on a running external tool.
+const POLL_MIN: Duration = Duration::from_millis(2);
+const POLL_MAX: Duration = Duration::from_millis(100);
+
+/// Read a child's output pipe to the end (an absent pipe reads as empty).
+fn read_pipe(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut buffer)?;
+    }
+    Ok(buffer)
+}
+
+/// Like [`Command::output`], but kills the process if `cancel` is cancelled.
 ///
-/// `std::fs::rename` silently replaces the target on both Windows and Unix,
-/// which could destroy a user's file.
+/// stdout and stderr are drained on helper threads while this thread polls
+/// the process, so a chatty tool can never block on a full pipe.
+///
+/// # Returns
+///
+/// `Some(output)` when the process exited on its own, `None` when it was killed.
 ///
 /// # Errors
 ///
-/// Returns [`io::ErrorKind::AlreadyExists`] if `to` exists, or the rename error.
+/// Returns the I/O error if the process cannot be started or waited on.
+pub(crate) fn output_cancellable(
+    command: &mut Command,
+    cancel: &CancelToken,
+) -> io::Result<Option<Output>> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    // `thread::scope` guarantees the reader threads are joined before it returns.
+    thread::scope(|scope| {
+        let stdout_reader = scope.spawn(move || read_pipe(stdout));
+        let stderr_reader = scope.spawn(move || read_pipe(stderr));
+        let mut delay = POLL_MIN;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if cancel.is_cancelled() {
+                child.kill()?;
+                child.wait()?;
+                break None;
+            }
+            thread::sleep(delay);
+            delay = (delay * 2).min(POLL_MAX);
+        };
+        // Re-raise a reader-thread panic on this thread instead of swallowing it.
+        let join = |reader: thread::ScopedJoinHandle<'_, io::Result<Vec<u8>>>| {
+            reader
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        };
+        let (stdout, stderr) = (join(stdout_reader)?, join(stderr_reader)?);
+        Ok(status.map(|status| Output {
+            status,
+            stdout,
+            stderr,
+        }))
+    })
+}
+
+/// Rename `from` to `to`, refusing to overwrite an existing file.
+///
+/// `std::fs::rename` silently replaces the target on both Windows and Unix.
+/// This uses the operating system's atomic "no replace" rename where the
+/// filesystem supports it (`renameat2` on Linux, `MoveFileExW` on Windows), so
+/// there is no gap in which another program could create the target first.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::AlreadyExists`] if `to` exists,
+/// [`io::ErrorKind::CrossesDevices`] if the two paths are on different drives,
+/// or the underlying rename error.
 pub(crate) fn rename_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
-    if to.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} already exists", to.display()),
-        ));
-    }
-    fs::rename(from, to)
+    renamest::rename_exclusive_fallback(from, to).map(drop)
+}
+
+/// Copy `from` to a new file `to`, failing instead of overwriting an existing file.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::AlreadyExists`] if `to` exists, or the copy error.
+pub(crate) fn copy_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut target = File::create_new(to)?;
+    io::copy(&mut source, &mut target)?;
+    target.set_permissions(source.metadata()?.permissions())
 }
 
 #[cfg(test)]
@@ -358,7 +478,7 @@ mod tests {
     struct FixedOperation(OperationStatus);
 
     impl FileOperation for FixedOperation {
-        fn execute(&self) -> Outcome {
+        fn execute(&self, _cancel: &CancelToken) -> Outcome {
             Outcome::new(self.0, format!("{:?}", self.0))
         }
     }
@@ -394,7 +514,7 @@ mod tests {
         ];
         let callbacks = AtomicUsize::new(0);
 
-        let outcomes = run_operations(&operations, 8, |_| {
+        let outcomes = run_operations(&operations, 8, &CancelToken::new(), |_| {
             callbacks.fetch_add(1, Ordering::Relaxed);
         })
         .expect("thread pool should start");
@@ -413,8 +533,87 @@ mod tests {
 
     #[test]
     fn run_operations_on_empty_input_does_nothing() {
-        let outcomes = run_operations::<FixedOperation, _>(&[], 4, |_| {}).expect("no pool needed");
+        let outcomes = run_operations::<FixedOperation, _>(&[], 4, &CancelToken::new(), |_| {})
+            .expect("no pool needed");
         assert!(outcomes.is_empty());
+    }
+
+    #[test]
+    fn cancelled_batch_starts_nothing() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let operations = [FixedOperation(OperationStatus::Success)];
+
+        let outcomes = run_operations(&operations, 2, &cancel, |_| {}).expect("pool");
+
+        assert!(outcomes.is_empty());
+    }
+
+    #[test]
+    fn cancel_token_clones_share_the_flag() {
+        let token = CancelToken::new();
+        let clone = token.clone();
+        clone.cancel();
+        assert!(token.is_cancelled());
+    }
+
+    /// A command that runs for about 30 seconds on every supported OS.
+    fn long_running_command() -> Command {
+        if cfg!(windows) {
+            let mut command = background_command("ping");
+            command.args(["-n", "30", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = background_command("sleep");
+            command.arg("30");
+            command
+        }
+    }
+
+    #[test]
+    fn output_cancellable_kills_the_process_promptly() {
+        let cancel = CancelToken::new();
+        let canceller = {
+            let cancel = cancel.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                cancel.cancel();
+            })
+        };
+        let started = std::time::Instant::now();
+
+        let output = output_cancellable(&mut long_running_command(), &cancel).expect("spawn");
+
+        canceller.join().expect("canceller thread");
+        assert!(output.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn output_cancellable_captures_output_when_not_cancelled() {
+        let mut command = background_command("rustc");
+        command.arg("--version");
+
+        let output = output_cancellable(&mut command, &CancelToken::new())
+            .expect("spawn")
+            .expect("not cancelled");
+
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with("rustc"));
+    }
+
+    #[test]
+    fn copy_no_clobber_refuses_existing_target() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let from = dir.path().join("from.txt");
+        let to = dir.path().join("to.txt");
+        fs::write(&from, b"new").expect("write");
+        fs::write(&to, b"old").expect("write");
+
+        let error = copy_no_clobber(&from, &to).expect_err("must not overwrite");
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).expect("read"), b"old");
     }
 
     #[test]

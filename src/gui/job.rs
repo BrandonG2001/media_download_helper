@@ -7,8 +7,8 @@
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
-use eframe::egui::{self, ProgressBar, Ui};
-use media_download_helper::operations::{FileOperation, Outcome, run_operations};
+use eframe::egui::{self, Button, ProgressBar, Ui};
+use media_download_helper::operations::{CancelToken, FileOperation, Outcome, run_operations};
 
 use super::dialogs::{Dialog, Dialogs};
 use super::widgets::line_list;
@@ -34,6 +34,7 @@ enum JobEvent {
 pub struct Reporter {
     sender: Sender<JobEvent>,
     ctx: egui::Context,
+    cancel: CancelToken,
 }
 
 impl Reporter {
@@ -69,12 +70,18 @@ impl Reporter {
     pub fn succeeded(&self) {
         self.send(JobEvent::Succeeded);
     }
+
+    /// The job's cancel flag, set when the user presses Cancel.
+    pub fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
 }
 
 /// A job's worker thread and its event channel.
 struct Running {
     receiver: Receiver<JobEvent>,
     handle: JoinHandle<()>,
+    cancel: CancelToken,
     succeeded: bool,
 }
 
@@ -115,9 +122,11 @@ impl Job {
         F: FnOnce(&Reporter) + Send + 'static,
     {
         let (sender, receiver) = mpsc::channel();
+        let cancel = CancelToken::new();
         let reporter = Reporter {
             sender,
             ctx: ctx.clone(),
+            cancel: cancel.clone(),
         };
         self.done = 0;
         self.total = 0;
@@ -125,8 +134,16 @@ impl Job {
         self.running = Some(Running {
             receiver,
             handle,
+            cancel,
             succeeded: false,
         });
+    }
+
+    /// Ask the running job to stop (no effect when idle).
+    pub fn cancel(&self) {
+        if let Some(running) = &self.running {
+            running.cancel.cancel();
+        }
     }
 
     /// Apply all pending events. Call once per frame.
@@ -164,19 +181,36 @@ impl Job {
         Some(finished.succeeded)
     }
 
-    /// Draw the progress bar with a `done / total` counter.
+    /// Draw the progress bar with a `done / total` counter, plus a Cancel
+    /// button while the job runs.
     pub fn progress_ui(&self, ui: &mut Ui) {
+        /// Width reserved to the right of the bar for the Cancel button.
+        const BUTTON_WIDTH: f32 = 100.0;
         // Precision loss in usize -> f32 is irrelevant for a progress fraction.
         let fraction = if self.total == 0 {
             0.0
         } else {
             self.done as f32 / self.total as f32
         };
-        ui.add(
-            ProgressBar::new(fraction)
+        ui.horizontal(|ui| {
+            let bar = ProgressBar::new(fraction)
                 .text(format!("{} / {}", self.done, self.total))
-                .animate(self.is_running()),
-        );
+                .animate(self.is_running());
+            let Some(running) = &self.running else {
+                ui.add(bar);
+                return;
+            };
+            ui.add(bar.desired_width((ui.available_width() - BUTTON_WIDTH).max(50.0)));
+            let cancelling = running.cancel.is_cancelled();
+            let label = if cancelling {
+                "Cancelling..."
+            } else {
+                "Cancel"
+            };
+            if ui.add_enabled(!cancelling, Button::new(label)).clicked() {
+                self.cancel();
+            }
+        });
     }
 
     /// Draw the scrolling log, filling the remaining space.
@@ -195,19 +229,30 @@ impl Job {
 ///
 /// # Returns
 ///
-/// The outcomes, or `None` if the thread pool could not start (an error dialog
-/// is queued in that case).
+/// The outcomes of the operations that ran, or `None` if the thread pool could
+/// not start (an error dialog is queued in that case). After a cancel, a log
+/// line says how many operations were never started.
 pub fn run_batch<O: FileOperation>(
     reporter: &Reporter,
     operations: &[O],
     max_workers: usize,
 ) -> Option<Vec<Outcome>> {
     reporter.set_total(operations.len());
-    run_operations(operations, max_workers, |outcome| {
-        reporter.completed(outcome.message())
-    })
+    let outcomes = run_operations(
+        operations,
+        max_workers,
+        reporter.cancel_token(),
+        |outcome| reporter.completed(outcome.message()),
+    )
     .map_err(|error| reporter.dialog(Dialog::error("Error", error.to_string())))
-    .ok()
+    .ok()?;
+    if reporter.cancel_token().is_cancelled() {
+        let not_started = operations.len() - outcomes.len();
+        reporter.log(format!(
+            "Cancelled - {not_started} item(s) were not started."
+        ));
+    }
+    Some(outcomes)
 }
 
 /// Messages of every non-successful outcome, ready to append to a dialog body.
@@ -284,6 +329,7 @@ mod tests {
 
         assert!(finished);
         assert!(!job.is_running());
+        job.cancel(); // idle: must be a harmless no-op
         assert_eq!((job.done, job.total), (2, 2));
         assert_eq!(job.log, ["first", "second line", "third"]);
     }

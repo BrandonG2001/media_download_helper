@@ -1,0 +1,226 @@
+//! End-to-end tests that run the real `ffmpeg` and `mkvmerge` binaries.
+//!
+//! They are `#[ignore]`d so a plain `cargo test` works without the tools. CI
+//! installs both and runs them with `cargo test -- --include-ignored`; locally:
+//!
+//! ```text
+//! cargo test --test media_pipeline -- --include-ignored
+//! ```
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use media_download_helper::operations::mkv::{
+    AudioLanguages, MkvTrack, MuxConfig, MuxOperation, TrackKind, identify,
+};
+use media_download_helper::operations::mp4::{
+    ConvertAndTagOperation, MetadataProvider, Mp4Error, OmdbMetadata,
+};
+use media_download_helper::operations::tools::ExternalTool;
+use media_download_helper::operations::{CancelToken, FileOperation, OperationStatus};
+
+/// Build a 1-second MKV with: one video track, English + Japanese audio, an
+/// English commentary track, and one English subtitle track.
+fn make_sample_mkv(dir: &Path, name: &str) -> PathBuf {
+    let subtitles = dir.join("subs.srt");
+    fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:00,900\nHello\n").expect("write srt");
+    let output = dir.join(name);
+    let status = Command::new(ExternalTool::Ffmpeg.program())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc=duration=1:size=64x64:rate=10"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=660:duration=1"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=880:duration=1"])
+        .arg("-i")
+        .arg(&subtitles)
+        .args([
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a", "-map", "4:s",
+        ])
+        .args(["-c:v", "mpeg4", "-c:a", "aac", "-c:s", "srt"])
+        .args([
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:0",
+            "title=Main",
+        ])
+        .args(["-metadata:s:a:1", "language=jpn"])
+        .args([
+            "-metadata:s:a:2",
+            "language=eng",
+            "-metadata:s:a:2",
+            "title=Director Commentary",
+        ])
+        .args(["-metadata:s:s:0", "language=eng"])
+        .arg(&output)
+        .status()
+        .expect("ffmpeg should start");
+    assert!(status.success(), "ffmpeg failed to build the sample file");
+    output
+}
+
+/// Tracks of one kind, as `(language, name)` pairs.
+fn tracks_of(tracks: &[MkvTrack], kind: TrackKind) -> Vec<(String, String)> {
+    tracks
+        .iter()
+        .filter(|track| track.kind() == kind)
+        .map(|track| {
+            (
+                track.language().unwrap_or("und").to_owned(),
+                track.name().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs ffmpeg and mkvmerge (run with --include-ignored)"]
+fn sample_file_has_the_expected_tracks() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = make_sample_mkv(dir.path(), "sample.mkv");
+
+    let tracks = identify(&source, &CancelToken::new()).expect("identify");
+
+    assert_eq!(tracks_of(&tracks, TrackKind::Video).len(), 1);
+    assert_eq!(tracks_of(&tracks, TrackKind::Audio).len(), 3);
+    assert_eq!(tracks_of(&tracks, TrackKind::Subtitles).len(), 1);
+}
+
+#[test]
+#[ignore = "needs ffmpeg and mkvmerge (run with --include-ignored)"]
+fn mux_keeps_english_audio_and_subtitles_and_drops_commentary() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = make_sample_mkv(dir.path(), "sample.mkv");
+    let destination = dir.path().join("out").join("sample_muxed.mkv");
+    let config = MuxConfig {
+        include_subtitles: true,
+        ..MuxConfig::default()
+    };
+
+    let outcome =
+        MuxOperation::new(source, destination.clone(), config).execute(&CancelToken::new());
+
+    assert_eq!(
+        outcome.status(),
+        OperationStatus::Success,
+        "{}",
+        outcome.message()
+    );
+    let tracks = identify(&destination, &CancelToken::new()).expect("identify output");
+    assert_eq!(
+        tracks_of(&tracks, TrackKind::Video),
+        [("und".to_owned(), String::new())]
+    );
+    // Audio is renamed to its codec; the commentary and Japanese tracks are gone.
+    assert_eq!(
+        tracks_of(&tracks, TrackKind::Audio),
+        [("eng".to_owned(), "AAC".to_owned())]
+    );
+    assert_eq!(tracks_of(&tracks, TrackKind::Subtitles).len(), 1);
+}
+
+#[test]
+#[ignore = "needs ffmpeg and mkvmerge (run with --include-ignored)"]
+fn mux_with_japanese_keeps_both_languages_without_subtitles() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = make_sample_mkv(dir.path(), "sample.mkv");
+    let destination = dir.path().join("both.mkv");
+    let config = MuxConfig {
+        languages: AudioLanguages {
+            english: true,
+            japanese: true,
+        },
+        include_subtitles: false,
+        require_english: true,
+    };
+
+    let outcome =
+        MuxOperation::new(source, destination.clone(), config).execute(&CancelToken::new());
+
+    assert_eq!(
+        outcome.status(),
+        OperationStatus::Success,
+        "{}",
+        outcome.message()
+    );
+    let tracks = identify(&destination, &CancelToken::new()).expect("identify output");
+    let languages: Vec<_> = tracks_of(&tracks, TrackKind::Audio)
+        .into_iter()
+        .map(|(language, _)| language)
+        .collect();
+    assert_eq!(languages, ["eng", "jpn"]);
+    assert!(tracks_of(&tracks, TrackKind::Subtitles).is_empty());
+}
+
+#[test]
+#[ignore = "needs ffmpeg and mkvmerge (run with --include-ignored)"]
+fn cancelled_mux_leaves_no_output() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = make_sample_mkv(dir.path(), "sample.mkv");
+    let destination = dir.path().join("cancelled.mkv");
+    let cancel = CancelToken::new();
+    cancel.cancel();
+
+    let outcome =
+        MuxOperation::new(source, destination.clone(), MuxConfig::default()).execute(&cancel);
+
+    assert_eq!(outcome.status(), OperationStatus::Skipped);
+    assert!(outcome.message().starts_with("Cancelled"));
+    assert!(!destination.exists());
+}
+
+/// Offline stand-in for OMDb returning fixed metadata.
+struct FakeOmdb;
+
+impl MetadataProvider for FakeOmdb {
+    fn fetch_metadata(&self, _imdb_id: &str) -> Result<OmdbMetadata, Mp4Error> {
+        Ok(serde_json::from_str(
+            r#"{"Title":"The Matrix","Year":"1999","Genre":"Action","Plot":"A hacker learns the truth.",
+                "Rated":"R","Poster":"N/A","Response":"True"}"#,
+        )
+        .expect("valid metadata"))
+    }
+
+    fn download(&self, _url: &str) -> Result<Vec<u8>, Mp4Error> {
+        Err(Mp4Error::Http("offline".to_owned()))
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg and mkvmerge (run with --include-ignored)"]
+fn convert_tags_and_organizes_the_mp4() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = make_sample_mkv(dir.path(), "The Matrix [imdbid - tt0133093].mkv");
+
+    let outcome = ConvertAndTagOperation::new(source, &FakeOmdb, true).execute(&CancelToken::new());
+
+    assert_eq!(
+        outcome.status(),
+        OperationStatus::Success,
+        "{}",
+        outcome.message()
+    );
+    let final_path = dir.path().join("R").join("The Matrix.mp4");
+    assert!(final_path.is_file(), "expected {}", final_path.display());
+    let tag = mp4ameta::Tag::read_from_path(&final_path).expect("read tags");
+    assert_eq!(tag.title(), Some("The Matrix"));
+    assert_eq!(tag.year(), Some("1999"));
+    // All three audio tracks and the subtitle survive the conversion.
+    let tracks = identify(&final_path, &CancelToken::new()).expect("identify mp4");
+    assert_eq!(tracks_of(&tracks, TrackKind::Audio).len(), 3);
+    assert_eq!(tracks_of(&tracks, TrackKind::Subtitles).len(), 1);
+}
+
+#[test]
+#[ignore = "needs ffmpeg and mkvmerge (run with --include-ignored)"]
+fn cancelled_conversion_leaves_no_mp4() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = make_sample_mkv(dir.path(), "Movie.mkv");
+    let cancel = CancelToken::new();
+    cancel.cancel();
+
+    let outcome = ConvertAndTagOperation::new(source, &FakeOmdb, false).execute(&cancel);
+
+    assert_eq!(outcome.status(), OperationStatus::Skipped);
+    assert!(!dir.path().join("Movie.mp4").exists());
+}

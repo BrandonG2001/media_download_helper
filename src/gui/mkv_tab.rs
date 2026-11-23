@@ -4,22 +4,25 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use eframe::egui::{self, Checkbox, Slider, TextEdit, Ui};
+use eframe::egui::{self, Checkbox, TextEdit, Ui};
 use media_download_helper::constants::videos_folder;
 use media_download_helper::operations::mkv::{
     DEFAULT_MUX_THREADS, MAX_MUX_THREADS, MUXED_SUFFIX, MuxConfig, MuxOperation, OutputMode,
     build_batch_mux_operations, describe_tracks, identify, tagged_output_name,
 };
 use media_download_helper::operations::{
-    FileOperation, OperationStatus, OutcomeSummary, display_name,
+    CancelToken, FileOperation, OperationStatus, OutcomeSummary, display_name,
 };
+
+use serde::{Deserialize, Serialize};
 
 use super::dialogs::{Dialog, Dialogs};
 use super::job::{Job, run_batch};
+use super::threads::ThreadSetting;
 use super::widgets::{CLEAR, FileDrop, GO, colored_button, line_list, path_label, pick_folder};
 
 /// Which sub-view is showing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 enum MkvView {
     #[default]
     Batch,
@@ -27,7 +30,10 @@ enum MkvView {
 }
 
 /// State of the MKV Muxer tab.
-#[derive(Default)]
+/// Saved between sessions (see `App::save`); fields marked `#[serde(skip)]` are
+/// runtime-only and come back from `Default` on load.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MkvTab {
     view: MkvView,
     batch: BatchMux,
@@ -91,25 +97,33 @@ fn default_output_base(input: &Path) -> String {
 }
 
 /// A labelled folder row with a Browse button.
-fn folder_row(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>, start: Option<&Path>) {
+///
+/// # Returns
+///
+/// `true` if the user picked a new folder this frame.
+fn folder_row(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>, start: Option<&Path>) -> bool {
     ui.horizontal(|ui| {
         ui.add_sized([110.0, 18.0], egui::Label::new(label));
-        if ui.button("Browse").clicked()
-            && let Some(folder) = pick_folder(start)
-        {
-            *path = Some(folder);
-        }
+        let picked = ui.button("Browse").clicked()
+            && pick_folder(start)
+                .map(|folder| *path = Some(folder))
+                .is_some();
         ui.label(path_label(path.as_deref(), "Not selected"));
-    });
+        picked
+    })
+    .inner
 }
 
 /// Batch sub-view state.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
 struct BatchMux {
     input_dir: Option<PathBuf>,
     output_dir: Option<PathBuf>,
     output_mode: OutputMode,
     config: MuxConfig,
-    threads: usize,
+    threads: ThreadSetting,
+    #[serde(skip)]
     job: Job,
 }
 
@@ -123,7 +137,7 @@ impl Default for BatchMux {
                 include_subtitles: true,
                 ..MuxConfig::default()
             },
-            threads: DEFAULT_MUX_THREADS,
+            threads: ThreadSetting::new(DEFAULT_MUX_THREADS),
             job: Job::default(),
         }
     }
@@ -132,18 +146,25 @@ impl Default for BatchMux {
 impl BatchMux {
     fn ui(&mut self, ui: &mut Ui) {
         let drop = FileDrop::read(ui);
+        let mut folders_changed = false;
         if let Some(folder) = drop.first_folder() {
             self.input_dir = Some(folder);
+            folders_changed = true;
         }
         drop.hint_ui(ui, "Drop a folder to use it as the input folder");
-        folder_row(ui, "Input folder:", &mut self.input_dir, None);
+        folders_changed |= folder_row(ui, "Input folder:", &mut self.input_dir, None);
         let output_start = self.output_dir.clone();
-        folder_row(
+        folders_changed |= folder_row(
             ui,
             "Output folder:",
             &mut self.output_dir,
             output_start.as_deref(),
         );
+        if folders_changed {
+            let folders = [self.input_dir.as_deref(), self.output_dir.as_deref()];
+            self.threads
+                .adapt_to(folders.into_iter().flatten(), DEFAULT_MUX_THREADS);
+        }
 
         ui.group(|ui| {
             ui.strong("Output Mode");
@@ -161,12 +182,7 @@ impl BatchMux {
 
         let threads = &mut self.threads;
         mux_options_ui(ui, &mut self.config, |ui| {
-            ui.group(|ui| {
-                ui.vertical(|ui| {
-                    ui.strong("Max Threads");
-                    ui.add(Slider::new(threads, 1..=MAX_MUX_THREADS));
-                });
-            });
+            threads.ui(ui, "Max Threads", MAX_MUX_THREADS);
         });
 
         self.job.progress_ui(ui);
@@ -198,7 +214,7 @@ impl BatchMux {
             }
             (_, output_dir) => output_dir.clone().unwrap_or_default(),
         };
-        let (mode, config, threads) = (self.output_mode, self.config, self.threads);
+        let (mode, config, threads) = (self.output_mode, self.config, self.threads.get());
         self.job.start(ctx, move |reporter| {
             let operations = build_batch_mux_operations(&input_dir, &output_dir, mode, config);
             if operations.is_empty() {
@@ -218,15 +234,23 @@ impl BatchMux {
 }
 
 /// Single-file sub-view state.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
 struct SingleMux {
+    #[serde(skip)]
     input_file: Option<PathBuf>,
     output_dir: Option<PathBuf>,
+    #[serde(skip)]
     output_name: String,
+    #[serde(skip)]
     imdb_id: String,
     config: MuxConfig,
+    #[serde(skip)]
     track_preview: Vec<String>,
     /// Receives the track listing from the background `mkvmerge -J` call.
+    #[serde(skip)]
     track_receiver: Option<Receiver<Vec<String>>>,
+    #[serde(skip)]
     job: Job,
 }
 
@@ -334,7 +358,7 @@ impl SingleMux {
         self.track_receiver = Some(receiver);
         let (path, ctx) = (file.clone(), ctx.clone());
         thread::spawn(move || {
-            let lines = match identify(&path) {
+            let lines = match identify(&path, &CancelToken::new()) {
                 Ok(tracks) => describe_tracks(&tracks),
                 Err(error) => vec![format!("Failed to read file: {error}")],
             };
@@ -371,7 +395,7 @@ impl SingleMux {
                 "Mux started\n   Input : {}\n   Output: {output_name}",
                 display_name(operation.source())
             ));
-            let outcome = operation.execute();
+            let outcome = operation.execute(reporter.cancel_token());
             reporter.log(outcome.message());
             match outcome.status() {
                 OperationStatus::Success => {

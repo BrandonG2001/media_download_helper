@@ -17,7 +17,9 @@ use media_download_helper::operations::rename::{
 use media_download_helper::operations::tv_seasons::{
     TvPlanEntry, TvSeasonsConfig, build_tv_rename_plan, format_plan,
 };
-use media_download_helper::operations::{FileOperation, Outcome, OutcomeSummary};
+use media_download_helper::operations::{CancelToken, FileOperation, Outcome, OutcomeSummary};
+
+use serde::{Deserialize, Serialize};
 
 use super::dialogs::{ConfirmAction, Dialog, Dialogs};
 use super::job::problem_report;
@@ -32,7 +34,7 @@ const FOOTER_HEIGHT: f32 = 40.0;
 const CLEANER_PATTERNS: [&str; 5] = ["[1080p ", "[720p", "[imdbid", "(", "_muxed"];
 
 /// Which rename mode is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 enum RenameMode {
     #[default]
     Cleaner,
@@ -60,18 +62,30 @@ impl RenameMode {
 }
 
 /// Filename Cleaner pattern selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum CleanerChoice {
-    Preset(&'static str),
+    /// Index into [`CLEANER_PATTERNS`] (an index, not the text, so it can be saved).
+    Preset(usize),
     Custom,
 }
 
+impl Default for CleanerChoice {
+    fn default() -> Self {
+        Self::Preset(0)
+    }
+}
+
 impl CleanerChoice {
-    fn label(self) -> &'static str {
+    /// The preset pattern text; `None` for custom or an out-of-range saved index.
+    fn preset(self) -> Option<&'static str> {
         match self {
-            Self::Preset(pattern) => pattern,
-            Self::Custom => "Custom...",
+            Self::Preset(index) => CLEANER_PATTERNS.get(index).copied(),
+            Self::Custom => None,
         }
+    }
+
+    fn label(self) -> &'static str {
+        self.preset().unwrap_or("Custom...")
     }
 }
 
@@ -82,11 +96,17 @@ struct FolderFile {
 }
 
 /// State of the Rename tab.
+/// Saved between sessions (see `App::save`); fields marked `#[serde(skip)]` are
+/// runtime-only and come back from `Default` on load.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
 pub struct RenameTab {
     mode: RenameMode,
     folder: Option<PathBuf>,
+    #[serde(skip)]
     files: Vec<FolderFile>,
     /// `previews[i]` is the new name for `files[i]`, or `None` for "no change".
+    #[serde(skip)]
     previews: Vec<Option<String>>,
     cleaner_choice: CleanerChoice,
     cleaner_custom: String,
@@ -99,9 +119,12 @@ pub struct RenameTab {
     affix_position: AffixPosition,
     tv_root: Option<PathBuf>,
     tv_config: TvSeasonsConfig,
+    #[serde(skip)]
     tv_plan: Vec<TvPlanEntry>,
+    #[serde(skip)]
     tv_preview: Vec<String>,
     /// Each entry is one batch of successful renames, newest last.
+    #[serde(skip)]
     undo_stack: Vec<Vec<RenameOperation>>,
 }
 
@@ -112,7 +135,7 @@ impl Default for RenameTab {
             folder: None,
             files: Vec::new(),
             previews: Vec::new(),
-            cleaner_choice: CleanerChoice::Preset(CLEANER_PATTERNS[0]),
+            cleaner_choice: CleanerChoice::default(),
             cleaner_custom: String::new(),
             power_preset: 0,
             power_search: String::new(),
@@ -258,8 +281,8 @@ impl RenameTab {
         ComboBox::from_id_salt("cleaner_pattern")
             .selected_text(self.cleaner_choice.label())
             .show_ui(ui, |ui| {
-                let choices = CLEANER_PATTERNS.map(CleanerChoice::Preset);
-                for choice in choices.into_iter().chain([CleanerChoice::Custom]) {
+                let presets = (0..CLEANER_PATTERNS.len()).map(CleanerChoice::Preset);
+                for choice in presets.chain([CleanerChoice::Custom]) {
                     changed |= ui
                         .selectable_value(&mut self.cleaner_choice, choice, choice.label())
                         .changed();
@@ -280,7 +303,11 @@ impl RenameTab {
         ui.horizontal(|ui| {
             ui.label("Preset");
             ComboBox::from_id_salt("power_preset")
-                .selected_text(POWER_RENAME_PRESETS[self.power_preset].label)
+                .selected_text(
+                    POWER_RENAME_PRESETS
+                        .get(self.power_preset)
+                        .map_or("(Custom)", |preset| preset.label),
+                )
                 .show_ui(ui, |ui| {
                     for (index, preset) in POWER_RENAME_PRESETS.iter().enumerate() {
                         if ui
@@ -404,7 +431,7 @@ impl RenameTab {
     /// The active Filename Cleaner pattern (trimmed, like the Python version).
     fn cleaner_pattern(&self) -> &str {
         match self.cleaner_choice {
-            CleanerChoice::Preset(pattern) => pattern.trim(),
+            CleanerChoice::Preset(_) => self.cleaner_choice.preset().unwrap_or_default().trim(),
             CleanerChoice::Custom => self.cleaner_custom.trim(),
         }
     }
@@ -427,6 +454,13 @@ impl RenameTab {
     }
 
     /// Recompute the preview for the current mode and settings.
+    /// Rebuild what is not saved (file list, previews, TV plan) after the
+    /// settings were loaded at startup.
+    pub fn restore(&mut self, dialogs: &mut Dialogs) {
+        self.reload_folder(dialogs);
+        self.refresh_preview();
+    }
+
     fn refresh_preview(&mut self) {
         if self.mode == RenameMode::TvSeasons {
             self.rebuild_tv_plan();
@@ -530,7 +564,12 @@ impl RenameTab {
     /// Rename sequentially (so two files never race for the same new name),
     /// then remember the successes for undo.
     fn execute_batch(&mut self, operations: Vec<RenameOperation>, dialogs: &mut Dialogs) {
-        let outcomes: Vec<Outcome> = operations.iter().map(FileOperation::execute).collect();
+        // Renames are instant metadata changes, so they are never cancelled.
+        let cancel = CancelToken::new();
+        let outcomes: Vec<Outcome> = operations
+            .iter()
+            .map(|operation| operation.execute(&cancel))
+            .collect();
         let successful: Vec<RenameOperation> = operations
             .into_iter()
             .zip(&outcomes)
@@ -551,13 +590,14 @@ impl RenameTab {
         let Some(batch) = self.undo_stack.pop() else {
             return;
         };
+        let cancel = CancelToken::new();
         let failures: Vec<String> = batch
             .iter()
             .filter_map(|operation| {
                 if !operation.destination().exists() {
                     return Some(format!("Missing: {}", operation.destination().display()));
                 }
-                let outcome = operation.reversed().execute();
+                let outcome = operation.reversed().execute(&cancel);
                 (!outcome.is_success()).then(|| outcome.message().to_owned())
             })
             .collect();

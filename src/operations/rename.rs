@@ -3,11 +3,12 @@
 //! The preview functions take and return bare filenames (`&str`) and never
 //! touch the disk, so the GUI can call them on every keystroke.
 
-use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use super::{FileOperation, Outcome, display_name, split_name};
+use serde::{Deserialize, Serialize};
+
+use super::{CancelToken, FileOperation, Outcome, display_name, rename_no_clobber, split_name};
 
 /// Renames `source` to `destination` in place, never overwriting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,14 +48,14 @@ impl RenameOperation {
 }
 
 impl FileOperation for RenameOperation {
-    fn execute(&self) -> Outcome {
-        let destination_name = display_name(&self.destination);
-        if self.destination.exists() {
-            return Outcome::skipped(format!("Skipped (exists): {destination_name}"));
-        }
+    fn execute(&self, _cancel: &CancelToken) -> Outcome {
         let source_name = display_name(&self.source);
-        match fs::rename(&self.source, &self.destination) {
+        let destination_name = display_name(&self.destination);
+        match rename_no_clobber(&self.source, &self.destination) {
             Ok(()) => Outcome::success(format!("Renamed: {source_name} -> {destination_name}")),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Outcome::skipped(format!("Skipped (exists): {destination_name}"))
+            }
             Err(error) => Outcome::error(format!("Error renaming {source_name}: {error}")),
         }
     }
@@ -136,7 +137,7 @@ pub fn power_rename_preview(
 }
 
 /// Where Prepend / Append inserts its text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AffixPosition {
     /// Before the whole filename.
     #[default]
@@ -182,6 +183,7 @@ pub fn prepend_append_preview(name: &str, text: &str, position: AffixPosition) -
 mod tests {
     use super::*;
     use crate::operations::OperationStatus;
+    use std::fs;
 
     #[test]
     fn cleaner_cuts_at_pattern_and_keeps_extension() {
@@ -267,9 +269,14 @@ mod tests {
         fs::write(&original, b"data").expect("write");
         let operation = RenameOperation::new(original.clone(), dir.path().join("new.txt"));
 
-        assert!(operation.execute().is_success());
+        assert!(operation.execute(&CancelToken::new()).is_success());
         assert!(operation.destination().exists());
-        assert!(operation.reversed().execute().is_success());
+        assert!(
+            operation
+                .reversed()
+                .execute(&CancelToken::new())
+                .is_success()
+        );
         assert!(original.exists());
     }
 
@@ -281,7 +288,7 @@ mod tests {
         fs::write(&source, b"a").expect("write");
         fs::write(&destination, b"b").expect("write");
 
-        let outcome = RenameOperation::new(source, destination).execute();
+        let outcome = RenameOperation::new(source, destination).execute(&CancelToken::new());
 
         assert_eq!(outcome.status(), OperationStatus::Skipped);
     }

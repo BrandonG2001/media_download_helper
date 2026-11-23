@@ -2,15 +2,18 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Button, ComboBox, DragValue, TextEdit, Ui};
+use eframe::egui::{self, Button, ComboBox, TextEdit, Ui};
 use media_download_helper::operations::flatten::{
-    DEFAULT_FLATTEN_THREADS, FileCategory, FlattenMoveOperation, build_flatten_operations,
-    delete_empty_folders, parse_custom_extensions,
+    DEFAULT_FLATTEN_THREADS, FileCategory, FlattenMoveOperation, MAX_FLATTEN_THREADS,
+    build_flatten_operations, delete_empty_folders, parse_custom_extensions,
 };
 use media_download_helper::operations::{OutcomeSummary, display_name};
 
+use serde::{Deserialize, Serialize};
+
 use super::dialogs::{ConfirmAction, Dialog, Dialogs};
 use super::job::{Job, problem_report, run_batch};
+use super::threads::ThreadSetting;
 use super::widgets::{
     DANGER, FileDrop, MIN_LIST_HEIGHT, colored_button, line_list, path_label, pick_folder,
 };
@@ -19,14 +22,21 @@ use super::widgets::{
 const FOOTER_HEIGHT: f32 = 70.0;
 
 /// State of the Folder Flattener tab.
+/// Saved between sessions (see `App::save`); fields marked `#[serde(skip)]` are
+/// runtime-only and come back from `Default` on load.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
 pub struct FlattenTab {
     root: Option<PathBuf>,
     delete_empty: bool,
     category: FileCategory,
     custom_extensions: String,
-    max_threads: usize,
+    threads: ThreadSetting,
+    #[serde(skip)]
     operations: Vec<FlattenMoveOperation>,
+    #[serde(skip)]
     preview: Vec<String>,
+    #[serde(skip)]
     job: Job,
 }
 
@@ -37,7 +47,7 @@ impl Default for FlattenTab {
             delete_empty: false,
             category: FileCategory::default(),
             custom_extensions: String::new(),
-            max_threads: DEFAULT_FLATTEN_THREADS,
+            threads: ThreadSetting::new(DEFAULT_FLATTEN_THREADS),
             operations: Vec::new(),
             preview: Vec::new(),
             job: Job::default(),
@@ -72,11 +82,9 @@ impl FlattenTab {
             ui.label(path_label(self.root.as_deref(), "No folder selected"));
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
+            self.threads.ui(ui, "Max Threads", MAX_FLATTEN_THREADS);
             ui.checkbox(&mut self.delete_empty, "Delete Empty Folders");
-            ui.add_space(20.0);
-            ui.label("Max Threads:");
-            ui.add(DragValue::new(&mut self.max_threads).range(1..=64));
         });
 
         ui.horizontal(|ui| {
@@ -116,6 +124,8 @@ impl FlattenTab {
 
     /// Use `folder` as the root and discard the old preview.
     fn set_root(&mut self, folder: PathBuf) {
+        self.threads
+            .adapt_to([folder.as_path()], DEFAULT_FLATTEN_THREADS);
         self.root = Some(folder);
         self.operations.clear();
         self.preview.clear();
@@ -169,7 +179,7 @@ impl FlattenTab {
             format!(
                 "Move {} files using {} threads?",
                 self.operations.len(),
-                self.max_threads
+                self.threads.get()
             ),
         ));
     }
@@ -180,7 +190,7 @@ impl FlattenTab {
             return;
         };
         let operations = std::mem::take(&mut self.operations);
-        let (threads, delete_empty) = (self.max_threads, self.delete_empty);
+        let (threads, delete_empty) = (self.threads.get(), self.delete_empty);
         self.job.start(ctx, move |reporter| {
             let Some(outcomes) = run_batch(reporter, &operations, threads) else {
                 return;

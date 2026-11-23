@@ -22,7 +22,14 @@ General UI:
 - **Ctrl + mouse wheel** zooms the whole interface (Ctrl + `+` / `-` / `0` also work).
 - Themes: **Dark** (default), **Light**, **Dark Blue**, **Gray** (picker in the top-right corner).
 - **Drag and drop** folders (or an `.mkv` in MKV Muxer > Single File) onto any tab instead of browsing.
-- Long-running work runs on background threads; the window stays responsive.
+- Long-running work runs on background threads; the window stays responsive, and a **Cancel**
+  button next to each progress bar stops the batch (running `ffmpeg`/`mkvmerge` processes are
+  killed and their partial output deleted).
+- **Settings are remembered** between sessions: theme, zoom, window size, the active tab, folders,
+  thread counts and options. They are stored per user by eframe (on Windows under
+  `%APPDATA%\Media Download Helper`). The OMDb API key is never written there.
+- **Hard-drive aware:** when a chosen folder is on a spinning hard drive, thread counts drop to 2
+  (parallel access makes HDDs slower); you can still raise them.
 
 ---
 
@@ -52,7 +59,7 @@ Get a free key at [omdbapi.com/apikey.aspx](https://www.omdbapi.com/apikey.aspx)
 
 ## Building
 
-Requires Rust **1.88+** ([rustup.rs](https://rustup.rs)).
+Requires Rust **1.98+** ([rustup.rs](https://rustup.rs)).
 
 ```bash
 cargo build --release
@@ -86,6 +93,7 @@ cargo build --release
 
 ```bash
 cargo test                       # unit tests + doc tests
+cargo test --test media_pipeline -- --include-ignored   # end-to-end, needs ffmpeg + mkvmerge
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo doc --no-deps --open       # API documentation
@@ -95,7 +103,9 @@ The [CI workflow](.github/workflows/ci.yml) runs these checks on Linux and Windo
 and every pull request.
 
 Tests use temporary directories and a fake metadata provider, so they never touch your real files
-and need no network, `ffmpeg` or `mkvmerge`.
+or the network. The end-to-end tests in `tests/media_pipeline.rs` generate a small MKV with ffmpeg
+and run the real muxer and converter on it; they are skipped by a plain `cargo test` and run in CI
+on Linux.
 
 ---
 
@@ -106,19 +116,23 @@ src/
 ├── lib.rs                  # Library root: GUI-independent logic
 ├── constants.rs            # Presets, extension lists, default folders
 ├── operations/
-│   ├── mod.rs              # FileOperation trait, Outcome, run_operations(), path helpers
+│   ├── mod.rs              # FileOperation, Outcome, CancelToken, run_operations(), path helpers
 │   ├── zip.rs              # ZipExtractOperation
 │   ├── flatten.rs          # FlattenMoveOperation, FileCategory, empty-folder cleanup
 │   ├── rename.rs           # RenameOperation + pure preview functions
 │   ├── tv_seasons.rs       # Normalize TV Seasons planner
 │   ├── mkv.rs              # mkvmerge identify / track selection / MuxOperation
 │   ├── tools.rs            # Locating and probing ffmpeg / mkvmerge (PATH or .env override)
+│   ├── storage.rs          # HDD/SSD detection and recommended worker counts
 │   └── mp4.rs              # ffmpeg, OMDb client, tagging, ConvertAndTagOperation
 ├── main.rs                 # Binary entry point (loads .env, opens the window)
+tests/
+└── media_pipeline.rs      # End-to-end tests with real ffmpeg / mkvmerge
 └── gui/
     ├── mod.rs              # App: tab bar, theme picker, Ctrl+scroll zoom, dialog routing
     ├── theme.rs            # Dark / Light / Dark Blue / Gray
     ├── tool_check.rs       # Startup tool check + missing-tool banner
+    ├── threads.rs          # Thread-count slider that adapts to hard drives
     ├── dialogs.rs          # In-app modal dialogs and confirmations
     ├── job.rs              # Background jobs: log + progress streaming over channels
     ├── widgets.rs          # Shared widgets (virtualised line list, coloured buttons)
@@ -156,7 +170,7 @@ Behaviour matches the Python app, except for these deliberate fixes:
 | MKV -> MP4 | Failed ffmpeg runs left a partial `.mp4` that later runs skipped | Partial output is deleted on failure |
 | MKV -> MP4 | Tags were only written when a poster downloaded; poster saved to a temp file | Tags always written, cover art added when available; poster kept in memory |
 | MKV -> MP4 | API key hard-coded in source | Read from `.env` / typed in, stored as a secret |
-| Renames / moves | Some paths could silently overwrite an existing file | Never overwrites; conflicts are reported as skipped/errors |
+| Renames / moves | Some paths could silently overwrite an existing file | Never overwrites: uses the OS's atomic no-replace rename; conflicts are reported as skipped |
 | Logs | Emoji status icons | Plain-text tags such as `[OK]`, `[SKIP]`, `[ERROR]` |
 
 The PyInstaller helper (`GUI_create_exe.py`) has no equivalent: `cargo build --release` produces
@@ -170,6 +184,7 @@ the executable directly.
 |---|---|
 | 1-15 | Python releases (ZIP extractor through MKV -> MP4 converter) |
 | 15.0.0 (Rust) | Full Rust port with feature parity, Ctrl+scroll zoom and selectable themes |
+| 15.1.0 (Rust) | Cancel button, remembered settings, atomic no-overwrite renames, hard-drive-aware thread counts, tool detection, drag-and-drop on every tab, CI with end-to-end media tests, MIT/Apache-2.0 license |
 
 ---
 

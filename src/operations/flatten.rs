@@ -6,16 +6,21 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use super::{FileOperation, Outcome, display_name};
+use super::{
+    CancelToken, FileOperation, Outcome, copy_no_clobber, display_name, rename_no_clobber,
+};
 use crate::constants::{AUDIO_EXTENSIONS, EBOOK_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
 
 /// Default number of parallel move threads.
 pub const DEFAULT_FLATTEN_THREADS: usize = 8;
+/// Maximum number of parallel move threads offered in the GUI.
+pub const MAX_FLATTEN_THREADS: usize = 32;
 
 /// A predefined file-type filter for the flattener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FileCategory {
     /// Accept every file.
     #[default]
@@ -134,13 +139,15 @@ impl FlattenMoveOperation {
     }
 }
 
-/// Move a file, falling back to copy + delete only when source and target are
-/// on different devices (e.g. the subfolder is a mount point). Any other rename
-/// error, such as a permission problem, is returned as-is.
+/// Move a file without ever overwriting the target.
+///
+/// Falls back to copy + delete only when source and target are on different
+/// devices (e.g. the subfolder is a mount point). Any other error, such as a
+/// permission problem or an existing target, is returned as-is.
 fn move_file(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
+    match rename_no_clobber(from, to) {
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-            fs::copy(from, to)?;
+            copy_no_clobber(from, to)?;
             fs::remove_file(from)
         }
         result => result,
@@ -148,15 +155,14 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 impl FileOperation for FlattenMoveOperation {
-    fn execute(&self) -> Outcome {
+    fn execute(&self, _cancel: &CancelToken) -> Outcome {
         let name = display_name(&self.source);
-        // Re-checked at execution time: something may have appeared since the
-        // preview was built, and `rename` would silently overwrite it.
-        if self.destination.exists() {
-            return Outcome::skipped(format!("Skipped (destination exists): {name}"));
-        }
         match move_file(&self.source, &self.destination) {
             Ok(()) => Outcome::success(format!("Moved: {name} -> {}", self.destination.display())),
+            // Something appeared at the target after the preview was built.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Outcome::skipped(format!("Skipped (destination exists): {name}"))
+            }
             Err(error) => Outcome::error(format!("Error moving {name}: {error}")),
         }
     }
@@ -311,7 +317,7 @@ mod tests {
         fs::create_dir_all(root.join("empty/nested")).expect("mkdir");
 
         let operations = build_flatten_operations::<&str>(root, &[]);
-        let outcomes = run_operations(&operations, 2, |_| {}).expect("pool");
+        let outcomes = run_operations(&operations, 2, &CancelToken::new(), |_| {}).expect("pool");
         delete_empty_folders(root);
 
         assert!(outcomes.iter().all(Outcome::is_success));
@@ -328,7 +334,8 @@ mod tests {
         touch(&source);
         fs::write(&destination, b"keep me").expect("write");
 
-        let outcome = FlattenMoveOperation::new(source, destination.clone()).execute();
+        let outcome =
+            FlattenMoveOperation::new(source, destination.clone()).execute(&CancelToken::new());
 
         assert_eq!(outcome.status(), OperationStatus::Skipped);
         assert_eq!(fs::read(destination).expect("read"), b"keep me");

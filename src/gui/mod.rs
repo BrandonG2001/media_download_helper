@@ -10,6 +10,7 @@ mod mkv_tab;
 mod mp4_tab;
 mod rename_tab;
 mod theme;
+mod threads;
 mod tool_check;
 mod widgets;
 mod zip_tab;
@@ -22,6 +23,7 @@ use media_download_helper::operations::tools::ExternalTool;
 use mkv_tab::MkvTab;
 use mp4_tab::Mp4Tab;
 use rename_tab::RenameTab;
+use serde::{Deserialize, Serialize};
 use theme::ThemeChoice;
 use tool_check::ToolCheck;
 use zip_tab::ZipTab;
@@ -32,7 +34,7 @@ const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 3.0;
 
 /// Top-level tabs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 enum Tab {
     #[default]
     Zip,
@@ -57,10 +59,17 @@ impl Tab {
 }
 
 /// Whole-application state.
+///
+/// Saved between sessions by eframe (window size and zoom are saved by eframe
+/// and egui themselves). Fields marked `#[serde(skip)]` are runtime-only.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct App {
     active_tab: Tab,
     theme: ThemeChoice,
+    #[serde(skip)]
     dialogs: Dialogs,
+    #[serde(skip)]
     tools: ToolCheck,
     zip: ZipTab,
     flatten: FlattenTab,
@@ -70,26 +79,21 @@ pub struct App {
 }
 
 impl App {
-    /// Create the app, apply the default (dark) theme and start checking for
-    /// the external tools in the background.
+    /// Create the app from the saved settings (or defaults on first run), apply
+    /// the theme and start checking for the external tools in the background.
     ///
     /// # Arguments
     ///
-    /// * `cc` - eframe creation context (gives access to the egui context)
+    /// * `cc` - eframe creation context (egui context + settings storage)
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let theme = ThemeChoice::default();
-        theme.apply(&cc.egui_ctx);
-        Self {
-            active_tab: Tab::default(),
-            theme,
-            dialogs: Dialogs::default(),
-            tools: ToolCheck::start(&cc.egui_ctx),
-            zip: ZipTab::default(),
-            flatten: FlattenTab::default(),
-            rename: RenameTab::default(),
-            mkv: MkvTab::default(),
-            mp4: Mp4Tab::default(),
-        }
+        let mut app: Self = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, eframe::APP_KEY))
+            .unwrap_or_default();
+        app.theme.apply(&cc.egui_ctx);
+        app.tools = ToolCheck::start(&cc.egui_ctx);
+        app.rename.restore(&mut app.dialogs);
+        app
     }
 
     /// Drain every tab's background events, including tabs that are not visible.
@@ -133,6 +137,11 @@ fn apply_ctrl_scroll_zoom(ctx: &egui::Context) {
 }
 
 impl eframe::App for App {
+    /// Called by eframe periodically and on exit to save the settings.
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, self);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // `Context` is a cheap reference-counted handle, so cloning it is fine.
         let ctx = ui.ctx().clone();
@@ -160,5 +169,36 @@ impl eframe::App for App {
             Some(ConfirmAction::TvRename) => self.rename.execute_tv(&mut self.dialogs),
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_through_serialization() {
+        let mut app = App {
+            theme: ThemeChoice::Gray,
+            active_tab: Tab::Mkv,
+            ..App::default()
+        };
+        app.zip =
+            serde_json::from_str(r#"{"folders":["/media/downloads"]}"#).expect("zip settings");
+
+        let saved = serde_json::to_string(&app).expect("serialize");
+        let restored: App = serde_json::from_str(&saved).expect("deserialize");
+
+        assert_eq!(restored.theme, ThemeChoice::Gray);
+        assert_eq!(restored.active_tab, Tab::Mkv);
+        assert_eq!(serde_json::to_string(&restored).expect("serialize"), saved);
+    }
+
+    #[test]
+    fn unknown_or_missing_fields_fall_back_to_defaults() {
+        let restored: App = serde_json::from_str(r#"{"theme":"Light","no_longer_exists":1}"#)
+            .expect("lenient load");
+        assert_eq!(restored.theme, ThemeChoice::Light);
+        assert_eq!(restored.active_tab, Tab::default());
     }
 }

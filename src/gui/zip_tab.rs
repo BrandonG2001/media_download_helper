@@ -5,16 +5,23 @@ use std::path::PathBuf;
 use eframe::egui::{Button, Frame, ScrollArea, Stroke, Ui};
 use media_download_helper::constants::downloads_folder;
 use media_download_helper::operations::OutcomeSummary;
+use media_download_helper::operations::storage::recommended_workers;
 use media_download_helper::operations::zip::{ZIP_WORKERS, build_zip_operations};
+
+use serde::{Deserialize, Serialize};
 
 use super::dialogs::{Dialog, Dialogs};
 use super::job::{Job, Reporter, run_batch};
 use super::widgets::{FileDrop, GO, colored_button, pick_folders};
 
 /// State of the ZIP Extractor tab.
-#[derive(Default)]
+/// Saved between sessions (see `App::save`); fields marked `#[serde(skip)]` are
+/// runtime-only and come back from `Default` on load.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ZipTab {
     folders: Vec<PathBuf>,
+    #[serde(skip)]
     job: Job,
 }
 
@@ -123,7 +130,13 @@ fn extract_all(folders: &[PathBuf], reporter: &Reporter) {
             Err(error) => reporter.log(format!("Could not read {}: {error}", folder.display())),
         }
     }
-    if let Some(outcomes) = run_batch(reporter, &operations, ZIP_WORKERS) {
+    let workers = recommended_workers(folders.iter().map(PathBuf::as_path), ZIP_WORKERS);
+    if workers < ZIP_WORKERS {
+        reporter.log(format!(
+            "Hard drive detected: extracting {workers} archives at a time"
+        ));
+    }
+    if let Some(outcomes) = run_batch(reporter, &operations, workers) {
         let summary = OutcomeSummary::from_outcomes(&outcomes);
         reporter.dialog(Dialog::info(
             "Done",
