@@ -69,11 +69,16 @@ pub enum TrackKind {
 struct TrackProperties {
     /// ISO 639-2 language code such as `"eng"`.
     language: Option<String>,
+    /// BCP 47 language tag such as `"en-US"` (newer files and mkvmerge versions).
+    language_ietf: Option<String>,
     /// Track title.
     track_name: Option<String>,
     /// Container-level commentary flag.
     #[serde(default)]
     flag_commentary: bool,
+    /// "Forced" flag: subtitles meant to always show (e.g. foreign-language signs).
+    #[serde(default)]
+    forced_track: bool,
 }
 
 /// One track of an MKV file.
@@ -117,6 +122,11 @@ impl MkvTrack {
             .filter(|name| !name.is_empty())
     }
 
+    /// Whether the track is flagged as forced.
+    pub fn is_forced(&self) -> bool {
+        self.properties.forced_track
+    }
+
     /// Whether the track is commentary, judged by its flag or a name containing "comment".
     pub fn is_commentary(&self) -> bool {
         self.properties.flag_commentary
@@ -134,68 +144,201 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-/// Whether a language code means English.
-fn is_english(language: &str) -> bool {
-    matches!(language, "eng" | "en")
+/// A language offered in the GUI, with every code it can appear under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Language {
+    /// Name shown in the GUI.
+    pub name: &'static str,
+    /// Codes meaning this language: the Matroska (ISO 639-2/B) code first, then
+    /// any ISO 639-2/T and ISO 639-1 variants. Never empty.
+    pub codes: &'static [&'static str],
 }
 
-/// Which audio languages to keep.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioLanguages {
-    /// Keep English (`eng` / `en`) audio.
-    pub english: bool,
-    /// Keep Japanese (`jpn`) audio.
-    pub japanese: bool,
+impl Language {
+    /// The code stored in settings (the Matroska code).
+    pub fn code(self) -> &'static str {
+        self.codes[0]
+    }
 }
 
-impl AudioLanguages {
-    /// Whether at least one language is selected.
-    pub fn any(self) -> bool {
-        self.english || self.japanese
+/// Languages offered as checkboxes in the MKV Muxer tab.
+pub const COMMON_LANGUAGES: [Language; 12] = [
+    Language {
+        name: "English",
+        codes: &["eng", "en"],
+    },
+    Language {
+        name: "Japanese",
+        codes: &["jpn", "ja"],
+    },
+    Language {
+        name: "Spanish",
+        codes: &["spa", "es"],
+    },
+    Language {
+        name: "French",
+        codes: &["fre", "fra", "fr"],
+    },
+    Language {
+        name: "German",
+        codes: &["ger", "deu", "de"],
+    },
+    Language {
+        name: "Italian",
+        codes: &["ita", "it"],
+    },
+    Language {
+        name: "Portuguese",
+        codes: &["por", "pt"],
+    },
+    Language {
+        name: "Russian",
+        codes: &["rus", "ru"],
+    },
+    Language {
+        name: "Korean",
+        codes: &["kor", "ko"],
+    },
+    Language {
+        name: "Chinese",
+        codes: &["chi", "zho", "zh"],
+    },
+    Language {
+        name: "Hindi",
+        codes: &["hin", "hi"],
+    },
+    Language {
+        name: "Arabic",
+        codes: &["ara", "ar"],
+    },
+];
+
+/// Whether a selected code and a track's code mean the same language, either
+/// literally or as two codes of one entry in [`COMMON_LANGUAGES`].
+fn codes_match(selected: &str, track_code: &str) -> bool {
+    let known_as = |language: &Language, code: &str| {
+        language
+            .codes
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(code))
+    };
+    selected.eq_ignore_ascii_case(track_code)
+        || COMMON_LANGUAGES
+            .iter()
+            .any(|language| known_as(language, selected) && known_as(language, track_code))
+}
+
+/// A set of chosen languages: checked common languages plus typed-in codes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LanguageSelection {
+    /// Codes of the checked [`COMMON_LANGUAGES`] (their [`Language::code`]).
+    pub common: Vec<String>,
+    /// Extra comma-separated codes typed by the user, e.g. `"pol, swe"`.
+    pub custom: String,
+}
+
+impl LanguageSelection {
+    /// A selection of the given common-language codes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use media_download_helper::operations::mkv::LanguageSelection;
+    ///
+    /// assert!(!LanguageSelection::of(&["eng"]).is_empty());
+    /// ```
+    pub fn of(codes: &[&str]) -> Self {
+        Self {
+            common: codes.iter().map(|code| (*code).to_owned()).collect(),
+            custom: String::new(),
+        }
     }
 
-    /// Whether audio in `language` should be kept.
-    pub fn allows(self, language: &str) -> bool {
-        (self.english && is_english(language)) || (self.japanese && language == "jpn")
+    /// Every selected code, common and custom.
+    fn codes(&self) -> impl Iterator<Item = &str> {
+        let custom = self
+            .custom
+            .split(',')
+            .map(str::trim)
+            .filter(|code| !code.is_empty());
+        self.common.iter().map(String::as_str).chain(custom)
+    }
+
+    /// Whether nothing is selected.
+    pub fn is_empty(&self) -> bool {
+        self.codes().next().is_none()
+    }
+
+    /// Whether `language` is checked.
+    pub fn contains(&self, language: Language) -> bool {
+        self.common.iter().any(|code| code == language.code())
+    }
+
+    /// Check or uncheck `language`.
+    pub fn set(&mut self, language: Language, selected: bool) {
+        self.common.retain(|code| code != language.code());
+        if selected {
+            self.common.push(language.code().to_owned());
+        }
+    }
+
+    /// Whether `track` is in one of the selected languages, judged by its
+    /// ISO 639-2 code or the primary part of its IETF tag (`en` of `en-US`).
+    pub fn matches(&self, track: &MkvTrack) -> bool {
+        let ietf_primary = track
+            .properties
+            .language_ietf
+            .as_deref()
+            .and_then(|tag| tag.split('-').next());
+        let track_codes = [track.language(), ietf_primary];
+        self.codes().any(|selected| {
+            track_codes
+                .iter()
+                .flatten()
+                .any(|track_code| codes_match(selected, track_code))
+        })
     }
 }
 
 /// Track-selection settings shared by batch and single-file muxing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 // Missing fields (e.g. from an older settings file) fall back to `Default`.
 #[serde(default)]
 pub struct MuxConfig {
     /// Audio languages to keep.
-    pub languages: AudioLanguages,
-    /// Keep English subtitle tracks.
+    pub audio_languages: LanguageSelection,
+    /// Keep subtitle tracks in [`Self::subtitle_languages`].
     pub include_subtitles: bool,
-    /// Skip files that have no non-commentary English audio.
-    pub require_english: bool,
+    /// Subtitle languages to keep when [`Self::include_subtitles`] is on.
+    pub subtitle_languages: LanguageSelection,
+    /// Keep forced subtitle tracks in any language.
+    pub keep_forced_subtitles: bool,
+    /// Skip files that have no non-commentary audio in a selected language.
+    pub require_audio_language: bool,
 }
 
 impl Default for MuxConfig {
     fn default() -> Self {
         Self {
-            languages: AudioLanguages {
-                english: true,
-                japanese: false,
-            },
+            audio_languages: LanguageSelection::of(&["eng"]),
             include_subtitles: false,
-            require_english: true,
+            subtitle_languages: LanguageSelection::of(&["eng"]),
+            keep_forced_subtitles: false,
+            require_audio_language: true,
         }
     }
 }
 
-/// Whether any non-commentary English audio track exists.
+/// Whether any non-commentary audio track is in one of `languages`.
 ///
 /// # Arguments
 ///
 /// * `tracks` - Tracks from [`identify`]
-pub fn has_required_english_audio(tracks: &[MkvTrack]) -> bool {
+/// * `languages` - The wanted audio languages
+pub fn has_wanted_audio(tracks: &[MkvTrack], languages: &LanguageSelection) -> bool {
     tracks.iter().any(|track| {
-        track.kind == TrackKind::Audio
-            && track.language().is_some_and(is_english)
-            && !track.is_commentary()
+        track.kind == TrackKind::Audio && languages.matches(track) && !track.is_commentary()
     })
 }
 
@@ -207,26 +350,20 @@ struct MuxSelection<'a> {
     subtitles: Vec<&'a MkvTrack>,
 }
 
-/// Choose all video, wanted non-commentary audio, and (optionally) English subtitles.
+/// Choose all video, wanted non-commentary audio, and the wanted subtitles.
 fn select_tracks<'a>(tracks: &'a [MkvTrack], config: &MuxConfig) -> MuxSelection<'a> {
     let of_kind = |kind: TrackKind| tracks.iter().filter(move |track| track.kind == kind);
     MuxSelection {
         video: of_kind(TrackKind::Video).collect(),
         audio: of_kind(TrackKind::Audio)
+            .filter(|track| config.audio_languages.matches(track) && !track.is_commentary())
+            .collect(),
+        subtitles: of_kind(TrackKind::Subtitles)
             .filter(|track| {
-                track
-                    .language()
-                    .is_some_and(|language| config.languages.allows(language))
-                    && !track.is_commentary()
+                (config.include_subtitles && config.subtitle_languages.matches(track))
+                    || (config.keep_forced_subtitles && track.is_forced())
             })
             .collect(),
-        subtitles: if config.include_subtitles {
-            of_kind(TrackKind::Subtitles)
-                .filter(|track| track.language() == Some("eng"))
-                .collect()
-        } else {
-            Vec::new()
-        },
     }
 }
 
@@ -383,10 +520,11 @@ pub fn describe_tracks(tracks: &[MkvTrack]) -> Vec<String> {
                     track.language().unwrap_or("und"),
                     track.codec,
                     track.name().unwrap_or("No name"),
-                    if track.is_commentary() {
-                        "  [COMMENTARY]"
-                    } else {
-                        ""
+                    match (track.is_commentary(), track.is_forced()) {
+                        (true, true) => "  [COMMENTARY] [FORCED]",
+                        (true, false) => "  [COMMENTARY]",
+                        (false, true) => "  [FORCED]",
+                        (false, false) => "",
                     },
                 ),
             });
@@ -465,9 +603,11 @@ impl MuxOperation {
             )));
         }
         let tracks = identify(&self.source, cancel)?;
-        if self.config.require_english && !has_required_english_audio(&tracks) {
+        if self.config.require_audio_language
+            && !has_wanted_audio(&tracks, &self.config.audio_languages)
+        {
             return Ok(Outcome::skipped(format!(
-                "Skipped (no English audio): {name}"
+                "Skipped (no audio in the selected languages): {name}"
             )));
         }
         let selection = select_tracks(&tracks, &self.config);
@@ -550,7 +690,7 @@ pub fn build_batch_mux_operations(
     input_dir: &Path,
     output_dir: &Path,
     mode: OutputMode,
-    config: MuxConfig,
+    config: &MuxConfig,
 ) -> Vec<MuxOperation> {
     find_files_recursive(input_dir, "mkv")
         .into_iter()
@@ -570,7 +710,7 @@ pub fn build_batch_mux_operations(
                     output_dir.join(relative).with_extension("mkv")
                 }
             };
-            MuxOperation::new(source, destination, config)
+            MuxOperation::new(source, destination, config.clone())
         })
         .collect()
 }
@@ -597,6 +737,8 @@ mod tests {
             {"id": 4, "type": "audio", "codec": "Opus", "properties": {"language": "jpn"}},
             {"id": 5, "type": "subtitles", "codec": "SRT", "properties": {"language": "eng"}},
             {"id": 6, "type": "subtitles", "codec": "SRT", "properties": {"language": "spa"}},
+            {"id": 8, "type": "subtitles", "codec": "SRT",
+             "properties": {"language": "fre", "language_ietf": "fr-CA", "forced_track": true}},
             {"id": 7, "type": "buttons", "codec": "VobBtn"}
         ]
     }"#;
@@ -610,8 +752,9 @@ mod tests {
     #[test]
     fn parses_mkvmerge_json() {
         let tracks = sample_tracks();
-        assert_eq!(tracks.len(), 8);
-        assert_eq!(tracks[7].kind(), TrackKind::Other);
+        assert_eq!(tracks.len(), 9);
+        assert!(tracks[7].is_forced());
+        assert_eq!(tracks[8].kind(), TrackKind::Other);
         assert_eq!(tracks[1].name(), Some("Surround"));
     }
 
@@ -627,12 +770,9 @@ mod tests {
     fn selection_filters_languages_commentary_and_subtitles() {
         let tracks = sample_tracks();
         let config = MuxConfig {
-            languages: AudioLanguages {
-                english: true,
-                japanese: true,
-            },
+            audio_languages: LanguageSelection::of(&["eng", "jpn"]),
             include_subtitles: true,
-            require_english: true,
+            ..MuxConfig::default()
         };
 
         let selection = select_tracks(&tracks, &config);
@@ -641,6 +781,47 @@ mod tests {
         assert_eq!(ids(&selection.video), [0]);
         assert_eq!(ids(&selection.audio), [1, 4]);
         assert_eq!(ids(&selection.subtitles), [5]);
+    }
+
+    #[test]
+    fn forced_subtitles_are_kept_in_any_language_when_asked() {
+        let tracks = sample_tracks();
+        let config = MuxConfig {
+            keep_forced_subtitles: true,
+            ..MuxConfig::default()
+        };
+
+        let selection = select_tracks(&tracks, &config);
+
+        let ids: Vec<_> = selection.subtitles.iter().map(|track| track.id()).collect();
+        assert_eq!(ids, [8]);
+    }
+
+    #[test]
+    fn languages_match_across_code_systems_and_custom_codes() {
+        let tracks = sample_tracks();
+        let french_by_t_code = LanguageSelection::of(&["fra"]);
+        let custom_spanish = LanguageSelection {
+            common: Vec::new(),
+            custom: " pol, SPA ".to_owned(),
+        };
+
+        assert!(french_by_t_code.matches(&tracks[7]));
+        assert!(custom_spanish.matches(&tracks[6]));
+        assert!(!custom_spanish.matches(&tracks[5]));
+        assert!(LanguageSelection::default().is_empty());
+    }
+
+    #[test]
+    fn checking_and_unchecking_common_languages() {
+        let mut selection = LanguageSelection::default();
+        let japanese = COMMON_LANGUAGES[1];
+
+        selection.set(japanese, true);
+        selection.set(japanese, true);
+        assert_eq!(selection.common, ["jpn"]);
+        selection.set(japanese, false);
+        assert!(!selection.contains(japanese));
     }
 
     #[test]
@@ -678,10 +859,11 @@ mod tests {
     }
 
     #[test]
-    fn english_requirement_ignores_commentary() {
+    fn audio_requirement_ignores_commentary() {
         let tracks = sample_tracks();
-        assert!(has_required_english_audio(&tracks));
-        assert!(!has_required_english_audio(&tracks[2..]));
+        let english = LanguageSelection::of(&["eng"]);
+        assert!(has_wanted_audio(&tracks, &english));
+        assert!(!has_wanted_audio(&tracks[2..], &english));
     }
 
     #[test]
@@ -707,10 +889,10 @@ mod tests {
             &input,
             &output,
             OutputMode::OutputFolder,
-            MuxConfig::default(),
+            &MuxConfig::default(),
         );
         let inline =
-            build_batch_mux_operations(&input, &output, OutputMode::Inline, MuxConfig::default());
+            build_batch_mux_operations(&input, &output, OutputMode::Inline, &MuxConfig::default());
 
         assert_eq!(
             mirrored[0].destination(),
@@ -732,7 +914,7 @@ mod tests {
             dir.path(),
             dir.path(),
             OutputMode::Inline,
-            MuxConfig::default(),
+            &MuxConfig::default(),
         );
 
         assert_eq!(operations.len(), 1);

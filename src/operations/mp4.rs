@@ -17,7 +17,7 @@ use std::time::Duration;
 use mp4ameta::{Img, MediaType, Tag};
 use regex::Regex;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::tools::ExternalTool;
@@ -33,6 +33,8 @@ pub const MAX_CONVERT_WORKERS: usize = 8;
 
 const OMDB_URL: &str = "https://www.omdbapi.com/";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a cached OMDb answer is reused before it is fetched again.
+pub const OMDB_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Stream mapping passed to ffmpeg between the input and output paths.
 const FFMPEG_STREAM_ARGS: [&str; 18] = [
@@ -90,7 +92,7 @@ fn http_error(error: ureq::Error) -> Mp4Error {
 }
 
 /// Metadata returned by the OMDb API (only the fields we use).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct OmdbMetadata {
     title: String,
@@ -190,6 +192,80 @@ impl MetadataProvider for OmdbClient {
             return Err(Mp4Error::Http(format!("HTTP {}", response.status())));
         }
         response.body_mut().read_to_vec().map_err(http_error)
+    }
+}
+
+/// [`MetadataProvider`] that remembers successful lookups on disk.
+///
+/// The free OMDb tier allows 1,000 requests per day, and re-running a batch
+/// would otherwise look every movie up again. Each answer is stored as
+/// `<imdb id>.json` in the cache folder and reused for [`OMDB_CACHE_MAX_AGE`].
+/// Failed lookups are never cached. Poster downloads go straight through.
+#[derive(Debug)]
+pub struct CachedProvider<P> {
+    inner: P,
+    cache_dir: Option<PathBuf>,
+    max_age: Duration,
+}
+
+impl<P: MetadataProvider> CachedProvider<P> {
+    /// Wrap `inner`, caching into `cache_dir` (`None` disables caching).
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - The provider that performs real lookups
+    /// * `cache_dir` - Folder for cached answers; created on first write
+    pub fn new(inner: P, cache_dir: Option<PathBuf>) -> Self {
+        Self {
+            inner,
+            cache_dir,
+            max_age: OMDB_CACHE_MAX_AGE,
+        }
+    }
+
+    /// Use a different expiry age (builder style).
+    pub fn with_max_age(mut self, max_age: Duration) -> Self {
+        self.max_age = max_age;
+        self
+    }
+
+    /// Cache file for `imdb_id`, or `None` if caching is off or the ID is not a
+    /// plain IMDb ID (which keeps arbitrary text out of file names).
+    fn cache_path(&self, imdb_id: &str) -> Option<PathBuf> {
+        let is_plain_id = !imdb_id.is_empty() && imdb_id.bytes().all(|b| b.is_ascii_alphanumeric());
+        let cache_dir = self.cache_dir.as_ref().filter(|_| is_plain_id)?;
+        Some(cache_dir.join(format!("{imdb_id}.json")))
+    }
+
+    /// A cached answer that is younger than `max_age`, if one exists and parses.
+    fn read_fresh(&self, path: &Path) -> Option<OmdbMetadata> {
+        let age = fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()?;
+        if age >= self.max_age {
+            return None;
+        }
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+}
+
+impl<P: MetadataProvider> MetadataProvider for CachedProvider<P> {
+    fn fetch_metadata(&self, imdb_id: &str) -> Result<OmdbMetadata, Mp4Error> {
+        let path = self.cache_path(imdb_id);
+        if let Some(cached) = path.as_deref().and_then(|path| self.read_fresh(path)) {
+            return Ok(cached);
+        }
+        let metadata = self.inner.fetch_metadata(imdb_id)?;
+        if let Some(path) = &path {
+            // Best effort: a cache that cannot be written only costs a future lookup.
+            let _ = path
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::write(path, serde_json::to_vec(&metadata).unwrap_or_default()));
+        }
+        Ok(metadata)
+    }
+
+    fn download(&self, url: &str) -> Result<Vec<u8>, Mp4Error> {
+        self.inner.download(url)
     }
 }
 
@@ -476,6 +552,66 @@ mod tests {
 
     fn metadata(json: &str) -> OmdbMetadata {
         serde_json::from_str(json).expect("valid metadata json")
+    }
+
+    /// Fake provider that counts lookups.
+    struct CountingProvider(std::sync::atomic::AtomicUsize);
+
+    impl MetadataProvider for CountingProvider {
+        fn fetch_metadata(&self, _imdb_id: &str) -> Result<OmdbMetadata, Mp4Error> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(metadata(r#"{"Title":"Cached","Response":"True"}"#))
+        }
+
+        fn download(&self, _url: &str) -> Result<Vec<u8>, Mp4Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn lookups(provider: &CachedProvider<CountingProvider>) -> usize {
+        provider.inner.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn cache_serves_repeat_lookups_from_disk() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let provider =
+            CachedProvider::new(CountingProvider(0.into()), Some(dir.path().join("omdb")));
+
+        let first = provider.fetch_metadata("tt0133093").expect("first lookup");
+        let second = provider.fetch_metadata("tt0133093").expect("second lookup");
+
+        assert_eq!(first, second);
+        assert_eq!(lookups(&provider), 1);
+        assert!(dir.path().join("omdb").join("tt0133093.json").is_file());
+    }
+
+    #[test]
+    fn expired_cache_entries_are_fetched_again() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let provider =
+            CachedProvider::new(CountingProvider(0.into()), Some(dir.path().to_path_buf()))
+                .with_max_age(Duration::ZERO);
+
+        provider.fetch_metadata("tt1").expect("first lookup");
+        provider.fetch_metadata("tt1").expect("second lookup");
+
+        assert_eq!(lookups(&provider), 2);
+    }
+
+    #[test]
+    fn unusual_ids_and_disabled_cache_bypass_the_disk() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let provider =
+            CachedProvider::new(CountingProvider(0.into()), Some(dir.path().to_path_buf()));
+        let uncached = CachedProvider::new(CountingProvider(0.into()), None);
+
+        provider.fetch_metadata("../escape").expect("lookup");
+        uncached.fetch_metadata("tt1").expect("lookup");
+        uncached.fetch_metadata("tt1").expect("lookup");
+
+        assert_eq!(fs::read_dir(dir.path()).expect("list").count(), 0);
+        assert_eq!(lookups(&uncached), 2);
     }
 
     #[test]

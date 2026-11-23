@@ -81,6 +81,16 @@ pub fn downloads_folder() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Folder where OMDb lookups are cached, inside the user's cache directory.
+///
+/// # Returns
+///
+/// `<cache dir>/media_download_helper/omdb` (on Windows under `%LOCALAPPDATA%`),
+/// or `None` if the platform has no cache directory.
+pub fn omdb_cache_folder() -> Option<PathBuf> {
+    dirs::cache_dir().map(|cache| cache.join("media_download_helper").join("omdb"))
+}
+
 /// Return the user's Videos folder, falling back to `~/Videos`.
 ///
 /// # Returns

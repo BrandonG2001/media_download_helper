@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use eframe::egui::{self, Checkbox, TextEdit, Ui};
+use eframe::egui::{self, Grid, RichText, TextEdit, Ui};
 use media_download_helper::constants::videos_folder;
 use media_download_helper::operations::mkv::{
-    DEFAULT_MUX_THREADS, MAX_MUX_THREADS, MUXED_SUFFIX, MuxConfig, MuxOperation, OutputMode,
-    build_batch_mux_operations, describe_tracks, identify, tagged_output_name,
+    COMMON_LANGUAGES, DEFAULT_MUX_THREADS, LanguageSelection, MAX_MUX_THREADS, MUXED_SUFFIX,
+    MuxConfig, MuxOperation, OutputMode, build_batch_mux_operations, describe_tracks, identify,
+    tagged_output_name,
 };
 use media_download_helper::operations::{
     CancelToken, FileOperation, OperationStatus, OutcomeSummary, display_name,
@@ -61,28 +62,61 @@ impl MkvTab {
     }
 }
 
-/// Language / filter checkboxes shared by both sub-views, plus optional extra columns.
+/// Columns in the language checkbox grid.
+const LANGUAGE_COLUMNS: usize = 3;
+
+/// Checkbox grid of [`COMMON_LANGUAGES`] plus a box for extra codes.
+fn language_picker_ui(ui: &mut Ui, id_salt: &str, selection: &mut LanguageSelection) {
+    Grid::new(id_salt)
+        .num_columns(LANGUAGE_COLUMNS)
+        .show(ui, |ui| {
+            for (index, language) in COMMON_LANGUAGES.into_iter().enumerate() {
+                let mut checked = selection.contains(language);
+                if ui.checkbox(&mut checked, language.name).changed() {
+                    selection.set(language, checked);
+                }
+                if (index + 1) % LANGUAGE_COLUMNS == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+    ui.horizontal(|ui| {
+        ui.label("Other codes:");
+        ui.add(
+            TextEdit::singleline(&mut selection.custom)
+                .desired_width(120.0)
+                .hint_text("e.g. pol, swe"),
+        )
+        .on_hover_text("Comma-separated ISO 639 language codes");
+    });
+}
+
+/// Language and filter options shared by both sub-views, plus optional extra columns.
 fn mux_options_ui(ui: &mut Ui, config: &mut MuxConfig, extra: impl FnOnce(&mut Ui)) {
     ui.horizontal_top(|ui| {
         ui.group(|ui| {
             ui.vertical(|ui| {
                 ui.strong("Audio Languages");
-                ui.checkbox(&mut config.languages.english, "English");
-                ui.checkbox(&mut config.languages.japanese, "Japanese");
+                language_picker_ui(ui, "audio_languages", &mut config.audio_languages);
+                ui.checkbox(
+                    &mut config.require_audio_language,
+                    "Skip files with no audio in these languages",
+                );
             });
         });
-        // "Skip if no English audio" is meaningless when English is not kept.
-        if !config.languages.english {
-            config.require_english = false;
-        }
         ui.group(|ui| {
             ui.vertical(|ui| {
-                ui.strong("Filters");
-                ui.add_enabled(
-                    config.languages.english,
-                    Checkbox::new(&mut config.require_english, "Skip if no English audio"),
+                ui.checkbox(
+                    &mut config.include_subtitles,
+                    RichText::new("Subtitles").strong(),
                 );
-                ui.checkbox(&mut config.include_subtitles, "Include English subtitles");
+                ui.add_enabled_ui(config.include_subtitles, |ui| {
+                    language_picker_ui(ui, "subtitle_languages", &mut config.subtitle_languages);
+                });
+                ui.checkbox(
+                    &mut config.keep_forced_subtitles,
+                    "Keep forced subtitles in any language",
+                );
             });
         });
         extra(ui);
@@ -203,7 +237,7 @@ impl BatchMux {
             self.job.log("[ERROR] No input folder selected");
             return;
         };
-        if !self.config.languages.any() {
+        if self.config.audio_languages.is_empty() {
             self.job.log("[ERROR] No audio languages selected");
             return;
         }
@@ -214,9 +248,9 @@ impl BatchMux {
             }
             (_, output_dir) => output_dir.clone().unwrap_or_default(),
         };
-        let (mode, config, threads) = (self.output_mode, self.config, self.threads.get());
+        let (mode, config, threads) = (self.output_mode, self.config.clone(), self.threads.get());
         self.job.start(ctx, move |reporter| {
-            let operations = build_batch_mux_operations(&input_dir, &output_dir, mode, config);
+            let operations = build_batch_mux_operations(&input_dir, &output_dir, mode, &config);
             if operations.is_empty() {
                 reporter.log("[ERROR] No MKV files found");
                 return;
@@ -374,7 +408,7 @@ impl SingleMux {
             self.job.log("[ERROR] No input file selected");
             return;
         };
-        if !self.config.languages.any() {
+        if self.config.audio_languages.is_empty() {
             self.job.log("[ERROR] No audio languages selected");
             return;
         }
@@ -387,7 +421,7 @@ impl SingleMux {
             name => name.to_owned(),
         };
         let destination = output_dir.join(tagged_output_name(&base, self.imdb_id.trim()));
-        let operation = MuxOperation::new(input_file.clone(), destination, self.config);
+        let operation = MuxOperation::new(input_file.clone(), destination, self.config.clone());
 
         self.job.start(ctx, move |reporter| {
             let output_name = display_name(operation.destination());

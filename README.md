@@ -11,10 +11,10 @@ It produces a single self-contained executable with no Python runtime and no ins
 
 | Tab | What it does |
 |---|---|
-| **ZIP Extractor** | Batch-extracts ZIP archives from one or more folders (multi-select picker or drag-and-drop from your file manager) in parallel, with a live progress bar; deletes each ZIP after a successful extraction |
+| **ZIP Extractor** | Batch-extracts ZIP archives from one or more folders (multi-select picker or drag-and-drop from your file manager) in parallel, with a live progress bar. Each archive extracts all-or-nothing: a corrupt archive or a cancel leaves the folder untouched, and the ZIP is only deleted on success |
 | **Folder Flattener** | Moves files from nested subfolders up to a root folder, with file-type filters, `(n)` conflict suffixes, and optional empty-folder cleanup |
 | **Rename** | Filename Cleaner, Power Rename (with presets), Prepend / Append, and Normalize TV Seasons, all with live preview and multi-level undo |
-| **MKV Muxer** | Keeps audio tracks by language, removes commentary, optionally keeps English subtitles; batch and single-file modes |
+| **MKV Muxer** | Keeps audio and subtitle tracks in the languages you pick (12 common languages plus any ISO 639 code), removes commentary, optionally keeps forced subtitles; batch and single-file modes |
 | **MKV -> MP4** | Converts MKV to MP4 with ffmpeg, fetches OMDb metadata + poster, embeds them, and files the result into rating folders (`PG-13/`, `R/`, ...) |
 
 General UI:
@@ -55,6 +55,10 @@ Get a free key at [omdbapi.com/apikey.aspx](https://www.omdbapi.com/apikey.aspx)
 
 `.env` is git-ignored. The key is held in a `secrecy::SecretString` and is never written to the log.
 
+Successful lookups are cached for 30 days in your user cache folder (on Windows
+`%LOCALAPPDATA%\media_download_helper\omdb`), so re-running a batch does not use up the free tier's
+1,000 requests per day. Delete that folder to force fresh lookups.
+
 ---
 
 ## Building
@@ -73,9 +77,16 @@ cargo build --release
   `media_download_helper.exe` runs on any Windows 10/11 machine without the VC++ redistributable.
   Copy the `.exe` (plus an optional `.env`) anywhere. Prebuilt `.zip` archives are attached to each
   GitHub release by the [release workflow](.github/workflows/release.yml).
-- **Linux (x86-64 / ARM64):** prebuilt `.tar.gz` archives are attached to each GitHub release by the
-  [release workflow](.github/workflows/release.yml), which runs whenever a `v*` tag is pushed.
-  They are built on Ubuntu 22.04, so they run on glibc 2.35+ distributions. To build yourself, do it on
+- **Linux (x86-64 / ARM64):** each GitHub release has a portable `.tar.gz` and a Debian/Ubuntu
+  package. The package adds a menu entry with the app icon and pulls in ffmpeg and MKVToolNix as
+  recommended packages:
+
+  ```bash
+  sudo apt install ./media-download-helper_<version>-1_amd64.deb   # or _arm64.deb
+  ```
+
+  Both are built by the [release workflow](.github/workflows/release.yml) on Ubuntu 22.04, so they
+  run on glibc 2.35+ distributions. To build yourself, do it on
   the target machine (or a matching container) because `ring` (used for HTTPS) compiles a little C code:
 
   ```bash
@@ -112,22 +123,24 @@ on Linux.
 ## Project structure
 
 ```
+build.rs                    # Embeds the icon + version info into the Windows .exe
+assets/
+├── icon.png / icon.ico     # App icon (window, .exe, Linux menu entry)
+└── media-download-helper.desktop  # Linux menu entry (installed by the .deb)
 src/
 ├── lib.rs                  # Library root: GUI-independent logic
-├── constants.rs            # Presets, extension lists, default folders
+├── constants.rs            # Presets, extension lists, default and cache folders
+├── main.rs                 # Binary entry point (loads .env, sets the icon, opens the window)
 ├── operations/
 │   ├── mod.rs              # FileOperation, Outcome, CancelToken, run_operations(), path helpers
-│   ├── zip.rs              # ZipExtractOperation
+│   ├── zip.rs              # ZipExtractOperation (all-or-nothing, via a staging folder)
 │   ├── flatten.rs          # FlattenMoveOperation, FileCategory, empty-folder cleanup
 │   ├── rename.rs           # RenameOperation + pure preview functions
 │   ├── tv_seasons.rs       # Normalize TV Seasons planner
-│   ├── mkv.rs              # mkvmerge identify / track selection / MuxOperation
+│   ├── mkv.rs              # mkvmerge identify, language selection, MuxOperation
+│   ├── mp4.rs              # ffmpeg, OMDb client + cache, tagging, ConvertAndTagOperation
 │   ├── tools.rs            # Locating and probing ffmpeg / mkvmerge (PATH or .env override)
-│   ├── storage.rs          # HDD/SSD detection and recommended worker counts
-│   └── mp4.rs              # ffmpeg, OMDb client, tagging, ConvertAndTagOperation
-├── main.rs                 # Binary entry point (loads .env, opens the window)
-tests/
-└── media_pipeline.rs      # End-to-end tests with real ffmpeg / mkvmerge
+│   └── storage.rs          # HDD/SSD detection and recommended worker counts
 └── gui/
     ├── mod.rs              # App: tab bar, theme picker, Ctrl+scroll zoom, dialog routing
     ├── theme.rs            # Dark / Light / Dark Blue / Gray
@@ -141,6 +154,8 @@ tests/
     ├── rename_tab.rs
     ├── mkv_tab.rs
     └── mp4_tab.rs
+tests/
+└── media_pipeline.rs       # End-to-end tests with real ffmpeg / mkvmerge
 ```
 
 ### Architecture
@@ -162,7 +177,7 @@ Behaviour matches the Python app, except for these deliberate fixes:
 | Area | Python | Rust |
 |---|---|---|
 | Folder Flattener | Two same-named files from different subfolders got the same destination and one overwrote the other | Destinations are deduplicated within the batch (case-insensitively on Windows/macOS) and existing files are never overwritten |
-| ZIP Extractor | Extracted to a temp folder, then moved every file | Streams entries directly to their destination; entries with unsafe paths (`../`) are skipped |
+| ZIP Extractor | Extracted to the system temp folder, then moved files one by one (a failure midway left a partial extraction) | Extracts into a staging folder on the same drive, then moves everything in with no-overwrite renames, rolling back on failure; entries with unsafe paths (`../`) are skipped |
 | MKV Muxer | Commentary flag ignored when a track had no name | Commentary detected by name **or** flag |
 | MKV Muxer | Re-running a batch overwrote existing outputs and re-muxed `_muxed` files into `*_muxed_muxed.mkv` | Existing outputs are skipped (`Skipped (output exists)`) and `*_muxed.mkv` inputs are ignored |
 | MKV Muxer | Single-file output name defaulted to the input name, colliding with it | Defaults to `<name>_muxed` |
@@ -185,6 +200,7 @@ the executable directly.
 | 1-15 | Python releases (ZIP extractor through MKV -> MP4 converter) |
 | 15.0.0 (Rust) | Full Rust port with feature parity, Ctrl+scroll zoom and selectable themes |
 | 15.1.0 (Rust) | Cancel button, remembered settings, atomic no-overwrite renames, hard-drive-aware thread counts, tool detection, drag-and-drop on every tab, CI with end-to-end media tests, MIT/Apache-2.0 license |
+| 15.2.0 (Rust) | All-or-nothing ZIP extraction, configurable mux languages and forced subtitles, OMDb lookup cache, app icon and version info, Linux .deb packages |
 
 ---
 

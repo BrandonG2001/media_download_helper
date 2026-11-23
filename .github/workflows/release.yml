@@ -1,5 +1,5 @@
-# Builds portable Linux (x86-64, ARM64) and Windows (x86-64) binaries and attaches them
-# to a GitHub release.
+# Builds portable Linux (x86-64, ARM64) and Windows (x86-64) binaries, plus Debian/Ubuntu
+# packages (.deb) for both Linux architectures, and attaches them to a GitHub release.
 #
 # Runs automatically when a version tag (e.g. v15.1.0) is pushed, or manually from the
 # Actions tab ("Run workflow") with an existing tag, to add binaries to an older release.
@@ -73,6 +73,25 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Install cargo-deb
+        if: matrix.platform == 'linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - name: Build .deb package
+        if: matrix.platform == 'linux'
+        # --no-build reuses the binary above; it is already stripped by the release profile.
+        run: |
+          cargo deb --locked --no-build --no-strip --target ${{ matrix.target }} --output .
+          for deb in *.deb; do sha256sum "$deb" > "$deb.sha256"; done
+      - name: Test-install the .deb
+        if: matrix.platform == 'linux' && matrix.arch == 'x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ./media-download-helper_*_amd64.deb
+          test -x /usr/bin/media_download_helper
+          test -f /usr/share/applications/media-download-helper.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/media-download-helper.png
       - name: Package
         run: |
           name="media_download_helper-${RELEASE_TAG}-${{ matrix.platform }}-${{ matrix.arch }}"
@@ -94,6 +113,7 @@ jobs:
           path: |
             media_download_helper-*.tar.gz*
             media_download_helper-*.zip*
+            *.deb*
           if-no-files-found: error
 
   publish:

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use media_download_helper::operations::mkv::{
-    AudioLanguages, MkvTrack, MuxConfig, MuxOperation, TrackKind, identify,
+    LanguageSelection, MkvTrack, MuxConfig, MuxOperation, TrackKind, identify,
 };
 use media_download_helper::operations::mp4::{
     ConvertAndTagOperation, MetadataProvider, Mp4Error, OmdbMetadata,
@@ -126,12 +126,9 @@ fn mux_with_japanese_keeps_both_languages_without_subtitles() {
     let source = make_sample_mkv(dir.path(), "sample.mkv");
     let destination = dir.path().join("both.mkv");
     let config = MuxConfig {
-        languages: AudioLanguages {
-            english: true,
-            japanese: true,
-        },
+        audio_languages: LanguageSelection::of(&["eng", "jpn"]),
         include_subtitles: false,
-        require_english: true,
+        ..MuxConfig::default()
     };
 
     let outcome =

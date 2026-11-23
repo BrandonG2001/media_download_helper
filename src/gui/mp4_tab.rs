@@ -3,10 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, TextEdit, Ui};
-use media_download_helper::constants::{OMDB_API_KEY_ENV, downloads_folder};
+use media_download_helper::constants::{OMDB_API_KEY_ENV, downloads_folder, omdb_cache_folder};
 use media_download_helper::operations::OutcomeSummary;
 use media_download_helper::operations::mp4::{
-    DEFAULT_CONVERT_WORKERS, MAX_CONVERT_WORKERS, OmdbClient, build_convert_operations,
+    CachedProvider, DEFAULT_CONVERT_WORKERS, MAX_CONVERT_WORKERS, OmdbClient,
+    build_convert_operations,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -133,7 +134,7 @@ impl Mp4Tab {
         let (workers, skip_without_imdb) = (self.workers.get(), self.skip_without_imdb);
 
         self.job.start(ctx, move |reporter| {
-            let client = OmdbClient::new(api_key);
+            let client = CachedProvider::new(OmdbClient::new(api_key), omdb_cache_folder());
             let operations = match build_convert_operations(&folder, &client, skip_without_imdb) {
                 Ok(operations) => operations,
                 Err(error) => {

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Media Download Helper
+Comment=Extract, flatten, rename, mux and tag downloaded media
+Exec=media_download_helper
+Icon=media-download-helper
+Terminal=false
+Categories=AudioVideo;Utility;
+Keywords=zip;rename;mkv;mp4;ffmpeg;

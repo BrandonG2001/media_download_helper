@@ -12,15 +12,21 @@ use anyhow::{Context, anyhow};
 /// Window title and persistence identifier.
 const APP_NAME: &str = "Media Download Helper";
 
+/// Window/taskbar icon, compiled into the binary.
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
 fn main() -> anyhow::Result<()> {
     // `.env` is optional: the API key can also be typed into the MKV -> MP4 tab.
     let _ = dotenvy::dotenv();
 
+    let icon =
+        eframe::icon_data::from_png_bytes(ICON_PNG).context("embedded icon is not a valid PNG")?;
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(APP_NAME)
             .with_inner_size([1200.0, 900.0])
-            .with_min_inner_size([800.0, 600.0]),
+            .with_min_inner_size([800.0, 600.0])
+            .with_icon(icon),
         ..Default::default()
     };
 

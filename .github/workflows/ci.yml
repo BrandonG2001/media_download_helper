@@ -34,3 +34,16 @@ jobs:
       - name: End-to-end media tests
         if: runner.os == 'Linux'
         run: cargo test --locked --test media_pipeline -- --include-ignored
+      # Build and install the .deb so packaging problems show up before a release.
+      - name: Install cargo-deb
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - name: Build and install the .deb package
+        if: runner.os == 'Linux'
+        run: |
+          cargo deb --locked --output .
+          sudo apt-get install -y --no-install-recommends ./media-download-helper_*_amd64.deb
+          test -x /usr/bin/media_download_helper
+          test -f /usr/share/applications/media-download-helper.desktop
